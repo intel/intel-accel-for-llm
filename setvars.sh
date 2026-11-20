@@ -57,6 +57,7 @@ export IAXL_QAT_ZIP_ENABLE=${IAXL_QAT_ZIP_ENABLE:-1} # Enable QAT compression wo
 export IAXL_IAA_ZIP_ENABLE=${IAXL_IAA_ZIP_ENABLE:-0} # Enable IAA (QPL) compression workers (0/1)
 export IAXL_CPU_ZIP_ENABLE=${IAXL_CPU_ZIP_ENABLE:-0} # Enable CPU compression workers (0/1); costs a lot of CPU, keep off unless needed
 export IAXL_DSA_GD_ENABLE=${IAXL_DSA_GD_ENABLE:-0}   # Use Intel DSA + GDRCopy transfers (0/1)
+export IAXL_KV_XFER_FULL_DUPLEX=${IAXL_KV_XFER_FULL_DUPLEX:-0} # Full-duplex KV transfer with DSA on: H2D via DSA, D2H via CUDA copy (0/1)
 
 # ---- Async KV load ----------------------------------------------------------
 export KVSHRINK_VLLM_KV_ASYNC_LOAD_ENABLED=${KVSHRINK_VLLM_KV_ASYNC_LOAD_ENABLED:-1}      # Enable asynchronous KV loading (0/1)
@@ -228,6 +229,7 @@ printf '%s\n' \
     "  IAXL_IAA_ZIP_ENABLE=$IAXL_IAA_ZIP_ENABLE" \
     "  IAXL_CPU_ZIP_ENABLE=$IAXL_CPU_ZIP_ENABLE" \
     "  IAXL_DSA_GD_ENABLE=$IAXL_DSA_GD_ENABLE" \
+    "  IAXL_KV_XFER_FULL_DUPLEX=$IAXL_KV_XFER_FULL_DUPLEX" \
     "  IAXL_DSA_H2D_CROSSOVER_KB=${IAXL_DSA_H2D_CROSSOVER_KB:-unset}" \
     "  IAXL_DSA_D2H_CROSSOVER_KB=${IAXL_DSA_D2H_CROSSOVER_KB:-unset}" \
     "  IAXL_ZIP_SEGMENT_SIZE_KB=${IAXL_ZIP_SEGMENT_SIZE_KB:-unset}" \

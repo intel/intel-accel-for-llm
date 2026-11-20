@@ -251,14 +251,16 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
                 page_bytes / 1024.0, chunk_indices.size());
     });
 #if defined(DSA_SUPPORT)
-
-    if (dsa_copy_chunks_batch(x->gpu_bar_base, chunk_stride, page_bytes, h2d, chunk_indices,
-                              cpu_ptrs, x->dsa_ticket)) {
+    // IAXL_KV_XFER_FULL_DUPLEX: DSA does H2D while the GPU copy engine does D2H, so the two
+    // directions run concurrently instead of sharing the DSA engine.
+    const bool use_dsa = h2d || !envs.IAXL_KV_XFER_FULL_DUPLEX;
+    if (use_dsa && dsa_copy_chunks_batch(x->gpu_bar_base, chunk_stride, page_bytes, h2d,
+                                         chunk_indices, cpu_ptrs, x->dsa_ticket)) {
         static std::once_flag dsa_h2d_noted;
         static std::once_flag dsa_d2h_noted;
         std::call_once(h2d ? dsa_h2d_noted : dsa_d2h_noted, [direction] {
-            fprintf(stderr, "[kv_xfer] copy_chunks_batch %s: using Intel DSA backend\n",
-                    direction);
+            fprintf(stderr, "[kv_xfer] copy_chunks_batch %s: using Intel DSA backend%s\n",
+                    direction, envs.IAXL_KV_XFER_FULL_DUPLEX ? " (D2H via CUDA)" : "");
         });
         return;
     }
