@@ -43,7 +43,8 @@ class Context {
         ctx.pool_ = &kv_pool::get_kv_pool(pool_name);
         const kv_pool::KVPool &cpu = kv_pool::get_kv_pool(cpu_pool);
         IAXL_CHECK(cpu.device == PoolDevice::CPU, "cpu_pool is not in CPU memory");
-        // A slot pool stages blocks of any size: the view makes block_bytes this pool's block.
+        // A slot pool view keeps the CPU pool's memory and redefines a block with the GPU /
+        // Remote layer's page size and dtype.
         ctx.cpu_pool_ = cpu.staging_for(*ctx.pool_);
 
         const kv_pool::KVPool &p = *ctx.pool_;
@@ -52,7 +53,10 @@ class Context {
             TORCH_CHECK(false, "RDMA (remote_pool) needs NIXL, which DEVICE=cpu builds do not link");
 #else
             ctx.ops_ = &kv_xfer::rdma_ops();
-            ctx.xctx_ = kv_xfer::rdma_context_create(p, ctx.cpu_pool_);
+            // RDMA keeps this pointer, so pass the stable registry entry rather than the movable
+            // Context member. Slot-pool staging views are for the local GPU path only.
+            IAXL_CHECK(cpu.slot_bytes == 0, "RDMA staging requires a fixed-geometry CPU pool");
+            ctx.xctx_ = kv_xfer::rdma_context_create(p, cpu);
 #endif
         } else {
             ctx.ops_ = &kv_xfer::gpu_ops();

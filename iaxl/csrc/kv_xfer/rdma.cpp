@@ -70,7 +70,7 @@ struct Rdma {
 
 struct XferContext {
     const KVPool *remote;
-    KVPool local; // staging view, owned: the Context's copy moves with the Context
+    const KVPool *local;
     nixlDlistH *remote_dlist;
     nixlDlistH *local_dlist;
 };
@@ -121,8 +121,6 @@ Reg &reg_of(Rdma &r, const KVPool &p) {
 
 // The CPU pool's descriptor list splits every block into the remote's outer_dims
 // sub-blocks of inner_size bytes, so it is built once the first remote pool is known.
-// One table per buffer: the daemon's fixed scratch pool stages one geometry, and a second
-// one is rejected here rather than addressed with the wrong stride.
 nixlDlistH *local_dlist(Rdma &r, const KVPool &local, const KVPool &remote) {
     std::lock_guard<std::mutex> lock(r.mu);
     Reg &reg = reg_of(r, local);
@@ -222,7 +220,7 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
     Rdma &r = Rdma::get();
     XferContext *x = as_ctx(ctx);
     const KVPool &remote = *x->remote;
-    const KVPool &local = x->local;
+    const KVPool &local = *x->local;
     const size_t n = chunk_indices.size();
     if (n == 0)
         return;
@@ -272,7 +270,7 @@ const Ops &rdma_ops() {
 context_t rdma_context_create(const KVPool &remote, const KVPool &local) {
     IAXL_CHECK(remote.device == PoolDevice::Remote, "rdma_context_create: pool is not remote");
     Rdma &r = Rdma::get();
-    XferContext *x = new XferContext{&remote, local, nullptr, nullptr};
+    XferContext *x = new XferContext{&remote, &local, nullptr, nullptr};
     {
         std::lock_guard<std::mutex> lock(r.mu);
         x->remote_dlist = reg_of(r, remote).dlist;
