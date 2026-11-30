@@ -79,9 +79,9 @@ class ScratchPool:
         self._allocate_count += count
         return FixedAlloc(idx)
 
-    def release(self, alloc: FixedAlloc):
-        self._free.extend(alloc.indices)
-        self._release_count += len(alloc.indices)
+    def release(self, allocation: FixedAlloc):
+        self._free.extend(allocation.indices)
+        self._release_count += len(allocation.indices)
 
     def available_count(self) -> int:
         return len(self._free)

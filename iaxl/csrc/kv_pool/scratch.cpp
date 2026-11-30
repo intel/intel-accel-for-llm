@@ -36,39 +36,40 @@ void ScratchPool::close() {
 
 std::optional<ScratchAlloc> ScratchPool::allocate(int64_t pages, int64_t page_bytes) {
     IAXL_CHECK(pages >= 0 && page_bytes > 0, "ScratchPool::allocate: bad request");
-    const int64_t per_page = (page_bytes + SCRATCH_SLOT_BYTES - 1) / SCRATCH_SLOT_BYTES;
+    const int64_t slots_per_page = (page_bytes + SCRATCH_SLOT_BYTES - 1) / SCRATCH_SLOT_BYTES;
 
     // All or nothing: count fitting pages, lowest address first, and stop once enough.
-    int64_t fit = 0;
-    for (auto it = free_.begin(); it != free_.end() && fit < pages; ++it)
-        fit += it->second / per_page;
-    if (fit < pages)
+    int64_t fitting_pages = 0;
+    for (auto it = free_.begin(); it != free_.end() && fitting_pages < pages; ++it)
+        fitting_pages += it->second / slots_per_page;
+    if (fitting_pages < pages)
         return std::nullopt;
 
     // Cut the pages from the same ranges in place; ranges past the last one used stay untouched.
-    ScratchAlloc alloc{{}, per_page};
-    alloc.indices.reserve(pages);
-    for (auto it = free_.begin(); static_cast<int64_t>(alloc.indices.size()) < pages;) {
+    ScratchAlloc allocation{{}, slots_per_page};
+    allocation.indices.reserve(pages);
+    for (auto it = free_.begin(); static_cast<int64_t>(allocation.indices.size()) < pages;) {
         const auto [start, length] = *it;
-        const int64_t take = std::min(length / per_page, pages - static_cast<int64_t>(alloc.indices.size()));
+        const int64_t take = std::min(length / slots_per_page,
+                                      pages - static_cast<int64_t>(allocation.indices.size()));
         for (int64_t j = 0; j < take; j++)
-            alloc.indices.push_back(start + j * per_page);
+            allocation.indices.push_back(start + j * slots_per_page);
         if (take == 0) {
             ++it;
             continue;
         }
         it = free_.erase(it);
-        if (length > take * per_page)
-            it = std::next(free_.emplace_hint(it, start + take * per_page, length - take * per_page));
+        if (length > take * slots_per_page)
+            it = std::next(free_.emplace_hint(it, start + take * slots_per_page, length - take * slots_per_page));
     }
-    used_ += pages * per_page;
+    used_ += pages * slots_per_page;
     allocate_count_++;
-    return alloc;
+    return allocation;
 }
 
-void ScratchPool::release(const ScratchAlloc &alloc) {
-    for (int64_t start : alloc.indices) {
-        int64_t end = start + alloc.per_page;
+void ScratchPool::release(const ScratchAlloc &allocation) {
+    for (int64_t start : allocation.indices) {
+        int64_t end = start + allocation.slots_per_page;
         auto next = free_.lower_bound(start);
         if (next != free_.end() && next->first == end) { // merge the right neighbour
             end += next->second;
@@ -83,7 +84,7 @@ void ScratchPool::release(const ScratchAlloc &alloc) {
         }
         free_.emplace_hint(next, start, end - start);
     }
-    used_ -= static_cast<int64_t>(alloc.indices.size()) * alloc.per_page;
+    used_ -= static_cast<int64_t>(allocation.indices.size()) * allocation.slots_per_page;
     release_count_++;
 }
 

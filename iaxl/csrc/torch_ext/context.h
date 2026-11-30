@@ -32,8 +32,8 @@ inline TaskQueue &omp_queue();
 class Context {
   public:
     // pool_name: the registered GPU / Remote / CPU-in-place KV pool (= tensor_key);
-    // cpu_pool: the CPU pool its blocks are staged in ("scratch", or pool_name when in place).
-    static Context create(const std::string &pool_name, const std::string &cpu_pool,
+    // cpu_pool_name: the CPU pool its blocks are staged in ("scratch", or pool_name when in place).
+    static Context create(const std::string &pool_name, const std::string &cpu_pool_name,
                           GpuTransferDirection direction = GpuTransferDirection::H2D,
                           const std::string &name = "", kv_xfer::stream_t work_stream = nullptr) {
         using kv_pool::PoolDevice;
@@ -41,11 +41,11 @@ class Context {
         ctx.name_ = name;
         ctx.direction_ = direction;
         ctx.pool_ = &kv_pool::get_kv_pool(pool_name);
-        const kv_pool::KVPool &cpu = kv_pool::get_kv_pool(cpu_pool);
-        IAXL_CHECK(cpu.device == PoolDevice::CPU, "cpu_pool is not in CPU memory");
+        const kv_pool::KVPool &cpu_pool = kv_pool::get_kv_pool(cpu_pool_name);
+        IAXL_CHECK(cpu_pool.device == PoolDevice::CPU, "cpu_pool is not in CPU memory");
         // A slot pool view keeps the CPU pool's memory and redefines a block with the GPU /
         // Remote layer's page size and dtype.
-        ctx.cpu_pool_ = cpu.staging_for(*ctx.pool_);
+        ctx.cpu_pool_ = cpu_pool.staging_for(*ctx.pool_);
 
         const kv_pool::KVPool &p = *ctx.pool_;
         if (p.device == PoolDevice::Remote) {
@@ -55,8 +55,8 @@ class Context {
             ctx.ops_ = &kv_xfer::rdma_ops();
             // RDMA keeps this pointer, so pass the stable registry entry rather than the movable
             // Context member. Slot-pool staging views are for the local GPU path only.
-            IAXL_CHECK(cpu.slot_bytes == 0, "RDMA staging requires a fixed-geometry CPU pool");
-            ctx.xctx_ = kv_xfer::rdma_context_create(p, cpu);
+            IAXL_CHECK(cpu_pool.slot_bytes == 0, "RDMA staging requires a fixed-geometry CPU pool");
+            ctx.xctx_ = kv_xfer::rdma_context_create(p, cpu_pool);
 #endif
         } else {
             ctx.ops_ = &kv_xfer::gpu_ops();

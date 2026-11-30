@@ -29,14 +29,15 @@ KVPool KVPool::staging_for(const KVPool &kv) const {
         kv.check_same_block_geometry(*this);
         return *this;
     }
-    const int64_t slots = (kv.block_bytes + slot_bytes - 1) / slot_bytes;
-    IAXL_CHECK(slots <= num_blocks, "KV block is larger than the whole slot pool");
+    const int64_t slots_per_page = (kv.block_bytes + slot_bytes - 1) / slot_bytes;
+    IAXL_CHECK(slots_per_page <= num_blocks, "KV block is larger than the whole slot pool");
     KVPool view = *this;
     view.inner_size = view.block_bytes = kv.block_bytes;
     // The codec picks shuffle / lossy masks by element type, so stage as the KV dtype.
     view.elem_size = kv.elem_size;
     view.dtype = kv.dtype;
-    view.num_blocks = num_blocks - slots + 1; // a block starting at the last valid slot still fits
+    // A block starting at the last valid slot still fits.
+    view.num_blocks = num_blocks - slots_per_page + 1;
     return view;
 }
 
