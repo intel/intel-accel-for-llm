@@ -97,7 +97,7 @@ class TestScratchPool(unittest.TestCase):
                 a = self.pool.allocate(rng.randint(1, 3), rng.choice([1, 2, 3]) * self.slot)
                 if a is not None:
                     live.append(a)
-            held = sorted((i, i + a.per_page) for a in live for i in a.indices)
+            held = sorted((i, i + a.slots_per_page) for a in live for i in a.indices)
             spans = sorted(held + [(s, s + n) for s, n in self.pool.free_ranges()])
             self.assertTrue(all(x[1] <= y[0] for x, y in zip(spans, spans[1:])))
             self.assertEqual(sum(e - s for s, e in spans), 10)
@@ -118,12 +118,12 @@ class TestScratchPool(unittest.TestCase):
         return list(zip(edges[::2].tolist(), (edges[1::2] - edges[::2]).tolist()))
 
     @classmethod
-    def _expected_pages(cls, used, pages, per_page):
+    def _expected_pages(cls, used, pages, slots_per_page):
         """按文档描述的算法算这批页该落在哪：从低地址切，每段切满整页。"""
         out = []
         for start, length in cls._free_runs(used):
-            take = min(length // per_page, pages - len(out))
-            out.extend(start + j * per_page for j in range(take))
+            take = min(length // slots_per_page, pages - len(out))
+            out.extend(start + j * slots_per_page for j in range(take))
             if len(out) == pages:
                 return out
         return None
@@ -144,29 +144,29 @@ class TestScratchPool(unittest.TestCase):
         live = []
         for _ in range(20000):
             if live and rng.random() < 0.55:
-                alloc = live.pop(rng.randrange(len(live)))
-                pool.release(alloc)
-                for start in alloc.indices:
-                    used[start : start + alloc.per_page] = False
+                allocation = live.pop(rng.randrange(len(live)))
+                pool.release(allocation)
+                for start in allocation.indices:
+                    used[start : start + allocation.slots_per_page] = False
             else:
                 pages = rng.randint(1, 4)
-                per_page = rng.choice((1, 2, 3, 40, 52))
-                alloc = pool.allocate(pages, per_page * self.slot)
-                expected = self._expected_pages(used, pages, per_page)
+                slots_per_page = rng.choice((1, 2, 3, 40, 52))
+                allocation = pool.allocate(pages, slots_per_page * self.slot)
+                expected = self._expected_pages(used, pages, slots_per_page)
                 if expected is None:
-                    self.assertIsNone(alloc)
+                    self.assertIsNone(allocation)
                 else:
-                    self.assertIsNotNone(alloc)
-                    self.assertEqual(alloc.per_page, per_page)
-                    self.assertEqual(list(alloc.indices), expected)
+                    self.assertIsNotNone(allocation)
+                    self.assertEqual(allocation.slots_per_page, slots_per_page)
+                    self.assertEqual(list(allocation.indices), expected)
                     for start in expected:
-                        used[start : start + per_page] = True
-                    live.append(alloc)
+                        used[start : start + slots_per_page] = True
+                    live.append(allocation)
             self.assertEqual(pool.free_ranges(), self._free_runs(used))
             self.assertEqual(pool.available_count(), int((~used).sum()))
 
-        for alloc in live:
-            pool.release(alloc)
+        for allocation in live:
+            pool.release(allocation)
         self.assertEqual(pool.free_ranges(), [(0, slots)])
 
     def test_random_ops_large_pool(self):
@@ -194,19 +194,19 @@ class TestScratchPool(unittest.TestCase):
         max_ranges = 0
         for step in range(5000):
             if live and rng.random() < 0.5:
-                alloc = live.pop(rng.randrange(len(live)))
-                pool.release(alloc)
-                for start in alloc.indices:
-                    used[start : start + alloc.per_page] = False
+                allocation = live.pop(rng.randrange(len(live)))
+                pool.release(allocation)
+                for start in allocation.indices:
+                    used[start : start + allocation.slots_per_page] = False
             else:
                 pages = rng.randint(1, 8)
-                per_page = rng.choice((1, 3, 40, 52))
-                alloc = pool.allocate(pages, per_page * self.slot)
-                if alloc is not None:
-                    for start in alloc.indices:
-                        self.assertFalse(used[start : start + alloc.per_page].any())
-                        used[start : start + alloc.per_page] = True
-                    live.append(alloc)
+                slots_per_page = rng.choice((1, 3, 40, 52))
+                allocation = pool.allocate(pages, slots_per_page * self.slot)
+                if allocation is not None:
+                    for start in allocation.indices:
+                        self.assertFalse(used[start : start + allocation.slots_per_page].any())
+                        used[start : start + allocation.slots_per_page] = True
+                    live.append(allocation)
             if step % 100 == 0:
                 ranges = pool.free_ranges()
                 max_ranges = max(max_ranges, len(ranges))
@@ -219,7 +219,7 @@ class TestScratchPool(unittest.TestCase):
         pool = self.pool  # setUp 建的 10 槽池子正好够用
 
         a = pool.allocate(1, self.slot + 1)  # 跨槽向上取整
-        self.assertEqual((a.per_page, list(a.indices)), (2, [0]))
+        self.assertEqual((a.slots_per_page, list(a.indices)), (2, [0]))
         pool.release(a)
 
         self.assertIsNone(pool.allocate(1, 11 * self.slot))  # 一页比池子还大

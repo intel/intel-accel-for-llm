@@ -288,7 +288,7 @@ inline constexpr int64_t SCRATCH_SLOT_BYTES = 16 * 1024;
 
 struct ScratchAlloc {
     std::vector<int64_t> indices; // first slot of every page
-    int64_t per_page = 0;         // slots per page
+    int64_t slots_per_page = 0;
 };
 
 class ScratchPool {
@@ -302,7 +302,7 @@ class ScratchPool {
 
     // nullopt when the pages do not fit; nothing changes then.
     std::optional<ScratchAlloc> allocate(int64_t pages, int64_t page_bytes);
-    void release(const ScratchAlloc &alloc);
+    void release(const ScratchAlloc &allocation);
     void close(); // unregisters the pool and frees the tensor
 
     int64_t num_slots() const { return num_slots_; }

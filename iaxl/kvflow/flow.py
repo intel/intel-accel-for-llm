@@ -45,7 +45,7 @@ def get_accelerator_device() -> str:
 @dataclass
 class Task:
     ctx: Any = None
-    scratch: Optional[Any] = None  # SlotPool handle or FixedAlloc; release once done
+    allocation: Optional[Union[ScratchAlloc, FixedAlloc]] = None  # release once done
 
     label: str = None
     tensor_key: str = None
@@ -116,7 +116,7 @@ class KVFlow:
 
         self.cache_size_bytes = int(cache_size_gb * 1024**3)
 
-        self.chunk_pool: Optional[ScratchPool] = None
+        self.chunk_pool: Optional[Union[SlotPool, FixedPool]] = None
         self._registered: List[str] = []  # KV pools registered by this instance
         self._pending_puts: Dict[int, Task] = {}
         self._pending_gets: Dict[int, Task] = {}
@@ -206,7 +206,7 @@ class KVFlow:
         # Layers may have different page sizes; the pool was registered by name (here or rpc.py).
         page_bytes = _iqt.get_kv_pool(tensor_key).block_bytes
         rounds, start = 0, 0.0
-        while (blocks := self.chunk_pool.allocate(count, page_bytes)) is None:
+        while (allocation := self.chunk_pool.allocate(count, page_bytes)) is None:
             if not (self._pending_puts or self._pending_gets):
                 raise RuntimeError(f"ScratchPool exhausted: need {count}, {self.chunk_pool.status()}")
             if rounds == 1:
@@ -218,7 +218,7 @@ class KVFlow:
         if rounds > 1:
             logger.warning("ScratchPool exhausted: waited %.3f ms (%d rounds) for %d blocks",
                            (time.perf_counter() - start) * 1e3, rounds, count)
-        return blocks
+        return allocation
 
     def _create_ctx(self, tensor_key: str, direction, description, work_stream):
         # tensor_key must be a registered pool (KVFlow.__init__ or rpc.py); C++ aborts otherwise.
@@ -270,8 +270,8 @@ class KVFlow:
             if self._in_place:
                 blocks = chunk_indices
             else:
-                scratch = self._allocate(num_chunks, tensor_key)
-                blocks = scratch.indices
+                allocation = self._allocate(num_chunks, tensor_key)
+                blocks = allocation.indices
                 ctx.xfer_chunks_batch(chunk_indices, blocks)
             ctx.xfer_finish()
 
@@ -280,7 +280,7 @@ class KVFlow:
 
             results[tensor_key] = task = Task(
                 ctx=ctx,
-                scratch=None if self._in_place else scratch,
+                allocation=None if self._in_place else allocation,
                 label=label,
                 tensor_key=tensor_key,
                 chunk_labels=chunk_labels,
@@ -318,9 +318,9 @@ class KVFlow:
             result.ctx.zip_wait()
             result.ctx = None
 
-            if result.scratch is not None:
-                self.chunk_pool.release(result.scratch)
-                result.scratch = None
+            if result.allocation is not None:
+                self.chunk_pool.release(result.allocation)
+                result.allocation = None
                 del self._pending_puts[id(result)]
 
         return True
@@ -368,8 +368,8 @@ class KVFlow:
                 if stream_sync_on_get and self.device_type is not None:
                     ctx.xfer_wait_cur_stream()
                 first_tensor = False
-            scratch = None if self._in_place else self._allocate(num_chunks, tensor_key)
-            blocks = chunk_indices if self._in_place else scratch.indices
+            allocation = None if self._in_place else self._allocate(num_chunks, tensor_key)
+            blocks = chunk_indices if self._in_place else allocation.indices
             priority = 0 if priorities is None else priorities[tensor_key]
             sort_key = -1 if sort_keys is None else sort_keys[tensor_key]
             ctx.unzip_from_mem(
@@ -386,7 +386,7 @@ class KVFlow:
 
             results[tensor_key] = task = Task(
                 ctx=ctx,
-                scratch=None if self._in_place else scratch,
+                allocation=None if self._in_place else allocation,
                 label=label,
                 tensor_key=tensor_key,
                 chunk_labels=chunk_labels,
@@ -447,9 +447,9 @@ class KVFlow:
 
             result.ctx = None
 
-            if result.scratch is not None:
-                self.chunk_pool.release(result.scratch)
-                result.scratch = None
+            if result.allocation is not None:
+                self.chunk_pool.release(result.allocation)
+                result.allocation = None
                 del self._pending_gets[id(result)]
 
         return True
