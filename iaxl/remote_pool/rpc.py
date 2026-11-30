@@ -237,8 +237,11 @@ class KVStoreService:
             shape = tuple(t["shape"])
             rt = RemoteTensor(peer, t["base"], shape, dtype, t["dev_id"])
             # One Remote pool per layer name; hybrid layers sharing a buffer share its RDMA dlist.
+            # The daemon stages one page geometry per layer into a fixed scratch pool; a packed
+            # block-outermost view cannot be addressed by the single RDMA descriptor table this
+            # path keeps, so a strided view is rejected at registration.
             torch_ext.register_kv_pool_remote(name, peer, rt.base, list(shape), rt.element_size(),
-                                              dtype, rt.dev_id, block_dim)
+                                              dtype, rt.dev_id, block_dim, chunk_stride=0)
             self.remote_names.append(name)
             kv_caches[name] = rt
         self.kvstore = KVStoreLocal(model_name=req["model_name"], block_dim=block_dim, kv_caches=kv_caches,
