@@ -211,7 +211,10 @@ export http_proxy="${http_proxy:-}"
 export https_proxy=$http_proxy
 
 # ---- Accelerator auto-config ------------------------------------------------
-accel_auto_config || return 1 2>/dev/null || exit 1 # Container only: measures IAXL_DSA_H2D_CROSSOVER_KB, IAXL_DSA_D2H_CROSSOVER_KB, IAXL_ZIP_SEGMENT_SIZE_KB unless set; with only one crossover set, DSA is not measured and the other stays 0 (always DSA)
+accel_auto_config || return 1 2>/dev/null || exit 1 # Container only: sets the *_AUTO_DETECT values below
+export IAXL_DSA_H2D_CROSSOVER_KB=${IAXL_DSA_H2D_CROSSOVER_KB:-${IAXL_DSA_H2D_CROSSOVER_KB_AUTO_DETECT:-}}
+export IAXL_DSA_D2H_CROSSOVER_KB=${IAXL_DSA_D2H_CROSSOVER_KB:-${IAXL_DSA_D2H_CROSSOVER_KB_AUTO_DETECT:-}}
+export IAXL_ZIP_SEGMENT_SIZE_KB=${IAXL_ZIP_SEGMENT_SIZE_KB:-${IAXL_ZIP_SEGMENT_SIZE_KB_AUTO_DETECT:-}}
 
 printf '%s\n' \
     "vLLM configuration:" \

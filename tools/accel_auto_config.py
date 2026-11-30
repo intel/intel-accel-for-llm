@@ -9,8 +9,10 @@ DSA, found by bisection; one process per vLLM worker whose GPU is on rank 0's so
 KVShrink connector binds that worker, all copying at the same time.
 QAT (IAXL_KV_COMPRESSION and IAXL_QAT_ZIP_ENABLE): segment sizes ranked by decompression throughput,
 in one process bound like rank 0; the list also serves IAA. With only IAA: half of IAXL_ZIP_SRC_CAP.
-A variable that is already set is kept. Prints the variables to export on one line of stdout, e.g.
-"IAXL_DSA_H2D_CROSSOVER_KB=256 IAXL_DSA_D2H_CROSSOVER_KB=256 IAXL_ZIP_SEGMENT_SIZE_KB=1024,512,...".
+A measurement whose variables are all already set is skipped. Prints <variable>_AUTO_DETECT values on
+one line of stdout, which setvars.sh uses for the variables that are not set, e.g.
+"IAXL_DSA_H2D_CROSSOVER_KB_AUTO_DETECT=256 IAXL_DSA_D2H_CROSSOVER_KB_AUTO_DETECT=256
+IAXL_ZIP_SEGMENT_SIZE_KB_AUTO_DETECT=1024,512,...".
 
 Example (in the container setvars.sh has already set IAXL_DSA_H2D_CROSSOVER_KB,
 IAXL_DSA_D2H_CROSSOVER_KB and IAXL_ZIP_SEGMENT_SIZE_KB, so unset them to measure again):
@@ -502,10 +504,8 @@ def calibrate_qat(context, num_workers: int) -> str:
 def main() -> None:
     started = time.monotonic()
     num_workers = int(os.environ["TP_SIZE"]) * int(os.environ["DP_SIZE"])
-    dsa_needed = (
-        env_truthy("IAXL_DSA_GD_ENABLE")
-        and env_unset("IAXL_DSA_H2D_CROSSOVER_KB")
-        and env_unset("IAXL_DSA_D2H_CROSSOVER_KB")
+    dsa_needed = env_truthy("IAXL_DSA_GD_ENABLE") and (
+        env_unset("IAXL_DSA_H2D_CROSSOVER_KB") or env_unset("IAXL_DSA_D2H_CROSSOVER_KB")
     )
     segment_needed = env_truthy("IAXL_KV_COMPRESSION") and env_unset("IAXL_ZIP_SEGMENT_SIZE_KB")
     qat_needed = segment_needed and env_truthy("IAXL_QAT_ZIP_ENABLE")
@@ -518,15 +518,15 @@ def main() -> None:
     try:
         if dsa_needed:
             crossovers = calibrate_dsa(context, num_workers)
-            settings.append(f"IAXL_DSA_H2D_CROSSOVER_KB={crossovers.h2d_kb}")
-            settings.append(f"IAXL_DSA_D2H_CROSSOVER_KB={crossovers.d2h_kb}")
+            settings.append(f"IAXL_DSA_H2D_CROSSOVER_KB_AUTO_DETECT={crossovers.h2d_kb}")
+            settings.append(f"IAXL_DSA_D2H_CROSSOVER_KB_AUTO_DETECT={crossovers.d2h_kb}")
         if qat_needed:
-            settings.append(f"IAXL_ZIP_SEGMENT_SIZE_KB={calibrate_qat(context, num_workers)}")
+            settings.append(f"IAXL_ZIP_SEGMENT_SIZE_KB_AUTO_DETECT={calibrate_qat(context, num_workers)}")
     except RuntimeError as error:
         sys.exit(f"[accel_auto_config] failed: {error}")
     if iaa_only:
         # Half of IAXL_ZIP_SRC_CAP: the remainder joins the last segment, so every segment fits.
-        settings.append(f"IAXL_ZIP_SEGMENT_SIZE_KB={int(os.environ['IAXL_ZIP_SRC_CAP']) // 2 // 1024}")
+        settings.append(f"IAXL_ZIP_SEGMENT_SIZE_KB_AUTO_DETECT={int(os.environ['IAXL_ZIP_SRC_CAP']) // 2 // 1024}")
     print(f"[accel_auto_config] done in {time.monotonic() - started:.1f} s", file=sys.stderr)
     print(" ".join(settings))
 
