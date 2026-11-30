@@ -15,6 +15,7 @@ import unittest
 os.environ.setdefault("IAXL_CPU_ZIP_ENABLE", "1")
 os.environ["IAXL_KV_LOSSY_TRUNC"] = "0"
 
+import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from iaxl import torch_ext  # noqa: E402
 
@@ -100,6 +101,147 @@ class TestScratchPool(unittest.TestCase):
             spans = sorted(held + [(s, s + n) for s, n in self.pool.free_ranges()])
             self.assertTrue(all(x[1] <= y[0] for x, y in zip(spans, spans[1:])))
             self.assertEqual(sum(e - s for s, e in spans), 10)
+
+
+    def _resize_pool(self, slots):
+        """换一个不同大小的池子：注册名固定是 scratch，先关掉 setUp 建的那个。"""
+        self.pool.close()
+        pool = torch_ext.ScratchPool(slots * self.slot, pin_memory=False)
+        self.addCleanup(pool.close)
+        return pool
+
+    @staticmethod
+    def _free_runs(used):
+        """影子位图 -> 空闲区间 [(start, length)]，升序。"""
+        free = np.concatenate(([False], ~used, [False]))
+        edges = np.flatnonzero(np.diff(free.astype(np.int8)))
+        return list(zip(edges[::2].tolist(), (edges[1::2] - edges[::2]).tolist()))
+
+    @classmethod
+    def _expected_pages(cls, used, pages, per_page):
+        """按文档描述的算法算这批页该落在哪：从低地址切，每段切满整页。"""
+        out = []
+        for start, length in cls._free_runs(used):
+            take = min(length // per_page, pages - len(out))
+            out.extend(start + j * per_page for j in range(take))
+            if len(out) == pages:
+                return out
+        return None
+
+    def test_random_ops_match_model(self):
+        """随机分配/释放序列，每一步都和影子位图对账。
+
+        对账三件事：返回的页（连起点一起）、free_ranges()、available_count()。
+        「相邻区间必须已合并」这条不变量由 free_ranges() 的逐项比较覆盖 —— 只查重叠和
+        覆盖是不行的，两段相邻的 (0,2)(2,4) 照样满足不重叠。
+        """
+        import random
+
+        rng = random.Random(1)
+        slots = 1024
+        pool = self._resize_pool(slots)
+        used = np.zeros(slots, dtype=bool)
+        live = []
+        for _ in range(20000):
+            if live and rng.random() < 0.55:
+                alloc = live.pop(rng.randrange(len(live)))
+                pool.release(alloc)
+                for start in alloc.indices:
+                    used[start : start + alloc.per_page] = False
+            else:
+                pages = rng.randint(1, 4)
+                per_page = rng.choice((1, 2, 3, 40, 52))
+                alloc = pool.allocate(pages, per_page * self.slot)
+                expected = self._expected_pages(used, pages, per_page)
+                if expected is None:
+                    self.assertIsNone(alloc)
+                else:
+                    self.assertIsNotNone(alloc)
+                    self.assertEqual(alloc.per_page, per_page)
+                    self.assertEqual(list(alloc.indices), expected)
+                    for start in expected:
+                        used[start : start + per_page] = True
+                    live.append(alloc)
+            self.assertEqual(pool.free_ranges(), self._free_runs(used))
+            self.assertEqual(pool.available_count(), int((~used).sum()))
+
+        for alloc in live:
+            pool.release(alloc)
+        self.assertEqual(pool.free_ranges(), [(0, slots)])
+
+    def test_random_ops_large_pool(self):
+        """65,536 槽的池子跑 2 万次操作：区间数上千时仍然一致。
+
+        每 200 次操作做一次全量对账（O(槽数)），其余每一步只校验分配到的页确实是空闲的。
+        """
+        import random
+
+        rng = random.Random(2)
+        slots = 65536
+        pool = self._resize_pool(slots)
+        used = np.zeros(slots, dtype=bool)
+
+        # 先铺碎片：8192 个单槽页，隔一个放掉一个 -> 4096 个单槽空闲区间。
+        pages = [pool.allocate(1, self.slot) for _ in range(8192)]
+        for a in pages:
+            used[a.indices[0]] = True
+        for a in pages[::2]:
+            pool.release(a)
+            used[a.indices[0]] = False
+        live = pages[1::2]
+        self.assertEqual(pool.free_ranges(), self._free_runs(used))
+
+        max_ranges = 0
+        for step in range(5000):
+            if live and rng.random() < 0.5:
+                alloc = live.pop(rng.randrange(len(live)))
+                pool.release(alloc)
+                for start in alloc.indices:
+                    used[start : start + alloc.per_page] = False
+            else:
+                pages = rng.randint(1, 8)
+                per_page = rng.choice((1, 3, 40, 52))
+                alloc = pool.allocate(pages, per_page * self.slot)
+                if alloc is not None:
+                    for start in alloc.indices:
+                        self.assertFalse(used[start : start + alloc.per_page].any())
+                        used[start : start + alloc.per_page] = True
+                    live.append(alloc)
+            if step % 100 == 0:
+                ranges = pool.free_ranges()
+                max_ranges = max(max_ranges, len(ranges))
+                self.assertEqual(ranges, self._free_runs(used))
+                self.assertEqual(pool.available_count(), int((~used).sum()))
+        self.assertGreater(max_ranges, 2000)  # 确实跑到过很碎的状态
+
+    def test_boundaries(self):
+        """取整、超池、零页、正好占满、尾部余数不足一页。"""
+        pool = self.pool  # setUp 建的 10 槽池子正好够用
+
+        a = pool.allocate(1, self.slot + 1)  # 跨槽向上取整
+        self.assertEqual((a.per_page, list(a.indices)), (2, [0]))
+        pool.release(a)
+
+        self.assertIsNone(pool.allocate(1, 11 * self.slot))  # 一页比池子还大
+
+        zero = pool.allocate(0, self.slot)  # 零页不占空间
+        self.assertEqual(list(zero.indices), [])
+        pool.release(zero)
+        self.assertEqual(pool.available_count(), 10)
+
+        b = [pool.allocate(1, 3 * self.slot) for _ in range(3)]  # 三次各一页，9 槽用完
+        self.assertEqual([list(x.indices) for x in b], [[0], [3], [6]])
+        self.assertIsNone(pool.allocate(1, 3 * self.slot))  # 剩 1 槽，装不下一页
+        c = pool.allocate(1, self.slot)  # 但小页可以用
+        self.assertEqual(list(c.indices), [9])
+        for x in b + [c]:
+            pool.release(x)
+
+        full = pool.allocate(10, self.slot)  # 正好占满
+        self.assertEqual(list(full.indices), list(range(10)))
+        self.assertIsNone(pool.allocate(1, self.slot))
+        pool.release(full)
+        self.assertEqual(pool.free_ranges(), [(0, 10)])
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
