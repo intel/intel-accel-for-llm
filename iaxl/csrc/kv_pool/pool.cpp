@@ -69,11 +69,15 @@ KVPool make_kv_pool(uintptr_t base, PoolDevice device, int dev_id,
     for (size_t d = chunk_dim + 1; d < shape.size(); d++)
         p.inner_size *= shape[d];
     p.chunk_stride = chunk_stride > 0 ? chunk_stride : p.inner_size;
-    // For a packed (strided) 2-D cache the gap belongs to the next page; for
+    // A view ends at its last valid segment, not at the following block. For
     // outer-dimension layouts the segment blocks stay contiguous.
-    p.outer_block_size = p.num_blocks * (p.outer_dims == 1 ? p.chunk_stride : p.inner_size);
+    p.outer_block_size = p.outer_dims == 1 && p.num_blocks > 0
+                             ? (p.num_blocks - 1) * p.chunk_stride + p.inner_size
+                             : p.num_blocks * p.inner_size;
     p.block_bytes = p.outer_dims * p.inner_size;
     p.total_bytes = static_cast<size_t>(p.outer_dims) * p.outer_block_size;
+    p.storage_base = base;
+    p.storage_bytes = p.total_bytes;
     return p;
 }
 
@@ -199,6 +203,9 @@ KVPool kv_pool_from_tensor(const torch::Tensor &t, PoolDevice device, int chunk_
                             t.sizes().vec(), t.element_size(),
                             static_cast<int32_t>(t.scalar_type()), chunk_dim, chunk_stride);
     p.pinned = t.is_cpu() && t.is_pinned();
+    const auto &storage = t.storage();
+    p.storage_base = reinterpret_cast<uintptr_t>(storage.data_ptr().get());
+    p.storage_bytes = storage.nbytes();
     return p;
 }
 
