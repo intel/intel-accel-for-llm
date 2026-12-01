@@ -86,6 +86,9 @@ class ScratchPool:
     def available_count(self) -> int:
         return len(self._free)
 
+    def total_count(self, shape: Optional[Sequence[int]] = None, dtype: Optional[torch.dtype] = None) -> int:
+        return self.num_blocks
+
     def total_bytes(self) -> int:
         return self.pool.nbytes
 
