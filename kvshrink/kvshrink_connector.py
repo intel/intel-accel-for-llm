@@ -357,11 +357,14 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         scheduler_output: SchedulerOutput, req_id: str
     ) -> list[list[int]]:
         # The scheduler's own block table, copied so later CoW moves cannot
-        # change the snapshot this step saves from.
-        return [
-            list(ids)
-            for ids in scheduler_output.kv_connector_block_state.get_block_ids(req_id)
-        ]
+        # change the snapshot this step saves from. vLLM 0.29 exposes the dict
+        # directly; 0.33 wraps it in get_block_ids().
+        state = scheduler_output.kv_connector_block_state
+        if hasattr(state, "get_block_ids"):
+            block_ids = state.get_block_ids(req_id)
+        else:
+            block_ids = state.block_ids[req_id]
+        return [list(ids) for ids in block_ids]
 
     @staticmethod
     def _boundary_offloads(scheduler_output: SchedulerOutput, req_id: str):
