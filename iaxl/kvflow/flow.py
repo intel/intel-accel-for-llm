@@ -171,13 +171,10 @@ class KVFlow:
         for name, t in kv_caches.items():
             if isinstance(t, RemoteTensor):
                 continue
-            # Block-outermost layouts give each layer a page view whose block stride
-            # is larger than the page; layouts chunked on an outer axis stay contiguous.
-            chunk_stride = t.stride(block_dim) * t.element_size() if block_dim == 0 else 0
             if t.is_cpu:
-                _iqt.register_kv_pool_cpu(name, t, block_dim, chunk_stride)
+                _iqt.register_kv_pool_cpu(name, t, block_dim)
             else:
-                _iqt.register_kv_pool_gpu(name, t, block_dim, chunk_stride)
+                _iqt.register_kv_pool_gpu(name, t, block_dim)
             self._registered.append(name)
         if not self._in_place:
             # The remote_pool daemon has no accelerator and stages one geometry per layer, the
@@ -223,7 +220,7 @@ class KVFlow:
     def _create_ctx(self, tensor_key: str, direction, description, work_stream):
         # tensor_key must be a registered pool (KVFlow.__init__ or rpc.py); C++ aborts otherwise.
         # Both pool kinds register under the same name, so the C++ side needs no branch.
-        cpu_pool = tensor_key if self._in_place else type(self.chunk_pool).NAME
+        cpu_pool = tensor_key if self._in_place else self.chunk_pool.NAME
         return Context.create(tensor_key, cpu_pool, direction, description, work_stream=work_stream)
 
     @profile_func(

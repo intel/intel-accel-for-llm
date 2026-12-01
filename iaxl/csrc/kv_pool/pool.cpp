@@ -96,8 +96,7 @@ Registry &registry() {
 bool same_geometry(const KVPool &a, const KVPool &b) {
     return a.base == b.base && a.device == b.device && a.shape == b.shape &&
            a.chunk_dim == b.chunk_dim && a.elem_size == b.elem_size && a.dtype == b.dtype &&
-           a.chunk_stride == b.chunk_stride && a.block_bytes == b.block_bytes &&
-           a.slot_bytes == b.slot_bytes;
+           a.chunk_stride == b.chunk_stride && a.slot_bytes == b.slot_bytes;
 }
 
 const KVPool &register_with_tensor(KVPool pool, const torch::Tensor *t) {
@@ -184,12 +183,9 @@ void add_pool_hooks(const PoolHooks &hooks) {
 
 int64_t tensor_bytes(const torch::Tensor &t) { return t.numel() * t.element_size(); }
 
-KVPool kv_pool_from_tensor(const torch::Tensor &t, PoolDevice device, int chunk_dim,
-                           int64_t chunk_stride) {
-    if (chunk_stride > 0) {
-        IAXL_CHECK(t.stride(chunk_dim) * t.element_size() == chunk_stride,
-                   "KVPool chunk_stride does not match the tensor stride");
-        // torch strides are in elements, not bytes.
+KVPool kv_pool_from_tensor(const torch::Tensor &t, PoolDevice device, int chunk_dim) {
+    if (chunk_dim == 0) {
+        // Packed pages are contiguous inside a page; the tensor itself supplies the page stride.
         int64_t expected = 1;
         for (int d = t.dim() - 1; d > chunk_dim; d--) {
             IAXL_CHECK(t.stride(d) == expected, "KVPool tensor inner dims must be contiguous");
@@ -198,6 +194,7 @@ KVPool kv_pool_from_tensor(const torch::Tensor &t, PoolDevice device, int chunk_
     } else {
         IAXL_CHECK(t.is_contiguous(), "a KVPool tensor must be contiguous");
     }
+    const int64_t chunk_stride = t.stride(chunk_dim) * t.element_size();
     KVPool p = make_kv_pool(reinterpret_cast<uintptr_t>(t.data_ptr()), device, t.device().index(),
                             t.sizes().vec(), t.element_size(),
                             static_cast<int32_t>(t.scalar_type()), chunk_dim, chunk_stride);
@@ -205,10 +202,9 @@ KVPool kv_pool_from_tensor(const torch::Tensor &t, PoolDevice device, int chunk_
     return p;
 }
 
-const KVPool &register_kv_pool_cpu(std::string name, const torch::Tensor &t, int chunk_dim,
-                                   int64_t chunk_stride) {
+const KVPool &register_kv_pool_cpu(std::string name, const torch::Tensor &t, int chunk_dim) {
     IAXL_CHECK(t.is_cpu(), "register_kv_pool_cpu: tensor is not on the CPU");
-    KVPool p = kv_pool_from_tensor(t, PoolDevice::CPU, chunk_dim, chunk_stride);
+    KVPool p = kv_pool_from_tensor(t, PoolDevice::CPU, chunk_dim);
     p.name = std::move(name);
     return register_with_tensor(std::move(p), &t);
 }
@@ -222,19 +218,17 @@ const KVPool &register_kv_pool_cpu_slots(std::string name, const torch::Tensor &
     return register_with_tensor(std::move(p), &t);
 }
 
-const KVPool &register_kv_pool_gpu(std::string name, const torch::Tensor &t, int chunk_dim,
-                                   int64_t chunk_stride) {
+const KVPool &register_kv_pool_gpu(std::string name, const torch::Tensor &t, int chunk_dim) {
     IAXL_CHECK(!t.is_cpu(), "register_kv_pool_gpu: tensor is on the CPU");
-    KVPool p = kv_pool_from_tensor(t, PoolDevice::GPU, chunk_dim, chunk_stride);
+    KVPool p = kv_pool_from_tensor(t, PoolDevice::GPU, chunk_dim);
     p.name = std::move(name);
     return register_with_tensor(std::move(p), &t);
 }
 
 const KVPool &register_kv_pool_remote(std::string name, const std::string &peer, uintptr_t base,
                                       const std::vector<int64_t> &shape, int64_t elem_size,
-                                      int32_t dtype, int dev_id, int chunk_dim, int64_t chunk_stride) {
-    KVPool p = make_kv_pool(base, PoolDevice::Remote, dev_id, shape, elem_size, dtype, chunk_dim,
-                            chunk_stride);
+                                      int32_t dtype, int dev_id, int chunk_dim) {
+    KVPool p = make_kv_pool(base, PoolDevice::Remote, dev_id, shape, elem_size, dtype, chunk_dim);
     p.name = std::move(name);
     p.peer = peer;
     return register_kv_pool(std::move(p));
