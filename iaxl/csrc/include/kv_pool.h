@@ -278,8 +278,9 @@ class Storage {
 };
 
 // ---- scratch pool (scratch.cpp) ----
-// One pinned [num_slots, SCRATCH_SLOT_BYTES] uint8 tensor registered as the slot pool NAME.
-// A page takes cdiv(page_bytes, SCRATCH_SLOT_BYTES) consecutive slots and its CPU block index
+// One pinned [num_slots, slot_bytes] uint8 tensor registered as the slot pool NAME.
+// Slot size is IAXL_SCRATCH_SLOT_SIZE_KB (default 16). A page takes
+// cdiv(page_bytes, slot_bytes) consecutive slots and its CPU block index
 // is its first slot. Pages of one allocation need not be adjacent: they are cut page by page
 // from the free slot ranges, lowest address first, so released space is reusable at once
 // whatever order transfers finish in. Not thread-safe: call it from one thread.
@@ -305,12 +306,14 @@ class ScratchPool {
     void close(); // unregisters the pool and frees the tensor
 
     int64_t num_slots() const { return num_slots_; }
+    int64_t slot_bytes() const { return slot_bytes_; }
     int64_t available() const { return num_slots_ - used_; }
-    size_t total_bytes() const { return static_cast<size_t>(num_slots_) * SCRATCH_SLOT_BYTES; }
+    size_t total_bytes() const { return static_cast<size_t>(num_slots_) * slot_bytes_; }
     std::string status() const;
 
   private:
     int64_t num_slots_ = 0;
+    int64_t slot_bytes_ = SCRATCH_SLOT_BYTES;
     int64_t used_ = 0;
     std::map<int64_t, int64_t> free_; // start -> length; neighbours are always merged
     uint64_t allocate_count_ = 0;

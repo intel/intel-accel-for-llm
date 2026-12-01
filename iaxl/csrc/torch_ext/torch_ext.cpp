@@ -63,6 +63,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("release", &kv_pool::ScratchPool::release, py::arg("allocation"))
         .def("close", &kv_pool::ScratchPool::close)
         .def_property_readonly("num_slots", &kv_pool::ScratchPool::num_slots)
+        .def_property_readonly("slot_bytes", &kv_pool::ScratchPool::slot_bytes)
         .def("available_count", &kv_pool::ScratchPool::available)
         .def("total_bytes", &kv_pool::ScratchPool::total_bytes)
         .def("status", &kv_pool::ScratchPool::status);

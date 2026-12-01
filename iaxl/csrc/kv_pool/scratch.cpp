@@ -8,14 +8,18 @@
 #include <sstream>
 
 #include "iaxl_common.h"
+#include "env.h"
 #include "kv_pool.h"
 
 namespace kv_pool {
 
 ScratchPool::ScratchPool(size_t bytes, bool pin_memory) {
-    const int64_t num_slots = static_cast<int64_t>(bytes / SCRATCH_SLOT_BYTES);
+    slot_bytes_ = static_cast<int64_t>(
+                          env_int("IAXL_SCRATCH_SLOT_SIZE_KB", SCRATCH_SLOT_BYTES / 1024)) *
+                      1024;
+    const int64_t num_slots = static_cast<int64_t>(bytes / slot_bytes_);
     IAXL_CHECK(num_slots > 0, "ScratchPool: size is below one slot");
-    auto t = torch::empty({num_slots, SCRATCH_SLOT_BYTES},
+    auto t = torch::empty({num_slots, slot_bytes_},
                           torch::TensorOptions().dtype(torch::kUInt8).pinned_memory(pin_memory));
     IAXL_CHECK(!pin_memory || t.is_pinned(), "ScratchPool: pin_memory=true did not take effect");
     // The registry keeps the tensor alive until close().
@@ -36,7 +40,7 @@ void ScratchPool::close() {
 
 std::optional<ScratchAlloc> ScratchPool::allocate(int64_t pages, int64_t page_bytes) {
     IAXL_CHECK(pages >= 0 && page_bytes > 0, "ScratchPool::allocate: bad request");
-    const int64_t slots_per_page = (page_bytes + SCRATCH_SLOT_BYTES - 1) / SCRATCH_SLOT_BYTES;
+    const int64_t slots_per_page = (page_bytes + slot_bytes_ - 1) / slot_bytes_;
 
     // All or nothing: count fitting pages, lowest address first, and stop once enough.
     int64_t fitting_pages = 0;
@@ -93,7 +97,7 @@ std::string ScratchPool::status() const {
     for (const auto &[_, length] : free_)
         largest = std::max(largest, length);
     std::ostringstream s;
-    s << "ScratchPool: " << num_slots_ << " slots x " << SCRATCH_SLOT_BYTES << " B, " << available()
+    s << "ScratchPool: " << num_slots_ << " slots x " << slot_bytes_ << " B, " << available()
       << " available in " << free_.size() << " ranges (largest " << largest
       << "), alloc/release=" << allocate_count_ << "/" << release_count_ << ", "
       << total_bytes() / (1 << 20) << " MB";
