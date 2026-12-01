@@ -352,18 +352,19 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             raise RuntimeError("KVStore has not been initialized")
         return self.kvstore
 
-    @staticmethod
     def _current_block_ids(
-        scheduler_output: SchedulerOutput, req_id: str
+        self, scheduler_output: SchedulerOutput, req_id: str
     ) -> list[list[int]]:
-        # The scheduler's own block table, copied so later CoW moves cannot
-        # change the snapshot this step saves from. vLLM 0.29 exposes the dict
-        # directly; 0.33 wraps it in get_block_ids().
+        # Copy the current snapshot so later CoW moves cannot change it. A
+        # cached decode without new blocks has no current snapshot in either
+        # vLLM 0.29 or 0.33, so keep the request's previous table.
         state = scheduler_output.kv_connector_block_state
         if hasattr(state, "get_block_ids"):
             block_ids = state.get_block_ids(req_id)
         else:
-            block_ids = state.block_ids[req_id]
+            block_ids = state.block_ids.get(req_id)
+        if block_ids is None:
+            block_ids = self._req_states[req_id].block_ids
         return [list(ids) for ids in block_ids]
 
     @staticmethod
