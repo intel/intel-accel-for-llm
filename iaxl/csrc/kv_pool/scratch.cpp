@@ -88,10 +88,6 @@ void ScratchPool::release(const ScratchAlloc &allocation) {
     release_count_++;
 }
 
-std::vector<std::pair<int64_t, int64_t>> ScratchPool::free_ranges() const {
-    return {free_.begin(), free_.end()};
-}
-
 std::string ScratchPool::status() const {
     int64_t largest = 0;
     for (const auto &[_, length] : free_)

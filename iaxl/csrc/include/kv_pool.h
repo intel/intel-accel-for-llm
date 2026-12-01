@@ -87,7 +87,7 @@ struct KVPool {
     std::vector<char *> block_ptrs(const std::vector<int64_t> &idx) const;
 };
 
-// The only geometry computation; `shape` is laid out contiguously.
+// The only geometry computation. `chunk_stride` supplies the actual block spacing for packed views.
 KVPool make_kv_pool(uintptr_t base, PoolDevice device, int dev_id, const std::vector<int64_t> &shape,
                     int64_t elem_size, int32_t dtype, int chunk_dim, int64_t chunk_stride = 0);
 
@@ -109,17 +109,14 @@ void add_pool_hooks(const PoolHooks &hooks);
 
 // ---- torch side (pool.cpp) ----
 // cpu/gpu: validates device and geometry, records pinned, keeps `t` alive until unregistered.
-// A zero `chunk_stride` means a contiguous tensor; a non-zero one addresses packed blocks.
-const KVPool &register_kv_pool_cpu(std::string name, const torch::Tensor &t, int chunk_dim = 0,
-                                   int64_t chunk_stride = 0);
+// Packed views are supported on chunk_dim 0; the tensor supplies its own chunk stride.
+const KVPool &register_kv_pool_cpu(std::string name, const torch::Tensor &t, int chunk_dim = 0);
 // A contiguous [num_slots, slot_bytes] uint8 tensor as a slot pool (see KVPool::slot_bytes).
 const KVPool &register_kv_pool_cpu_slots(std::string name, const torch::Tensor &t);
-const KVPool &register_kv_pool_gpu(std::string name, const torch::Tensor &t, int chunk_dim,
-                                   int64_t chunk_stride = 0);
+const KVPool &register_kv_pool_gpu(std::string name, const torch::Tensor &t, int chunk_dim);
 const KVPool &register_kv_pool_remote(std::string name, const std::string &peer, uintptr_t base,
                                       const std::vector<int64_t> &shape, int64_t elem_size,
-                                      int32_t dtype, int dev_id, int chunk_dim,
-                                      int64_t chunk_stride = 0);
+                                      int32_t dtype, int dev_id, int chunk_dim);
 
 // Block idx as a view of `t` (the tensor the pool was registered with).
 torch::Tensor block_tensor(const torch::Tensor &t, const KVPool &pool, int64_t idx);
@@ -130,8 +127,7 @@ torch::Tensor block_tensor(const KVPool &pool, int64_t idx);
 int64_t block_index_of(const KVPool &pool, const torch::Tensor &block);
 std::vector<int64_t> block_indices_of(const KVPool &pool, const std::vector<torch::Tensor> &blocks);
 int64_t tensor_bytes(const torch::Tensor &t);
-KVPool kv_pool_from_tensor(const torch::Tensor &t, PoolDevice device, int chunk_dim,
-                           int64_t chunk_stride = 0);
+KVPool kv_pool_from_tensor(const torch::Tensor &t, PoolDevice device, int chunk_dim);
 
 inline constexpr char LABEL_SEP = ':';
 
@@ -308,7 +304,6 @@ class ScratchPool {
     int64_t num_slots() const { return num_slots_; }
     int64_t available() const { return num_slots_ - used_; }
     size_t total_bytes() const { return static_cast<size_t>(num_slots_) * SCRATCH_SLOT_BYTES; }
-    std::vector<std::pair<int64_t, int64_t>> free_ranges() const; // (start, length), ascending
     std::string status() const;
 
   private:
