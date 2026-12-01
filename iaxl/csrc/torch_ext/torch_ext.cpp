@@ -51,8 +51,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     m.def("register_kv_pool_cpu", &kv_pool::register_kv_pool_cpu, py::arg("name"), py::arg("tensor"),
           py::arg("chunk_dim") = 0, py::return_value_policy::reference);
-    m.def("register_kv_pool_cpu_slots", &kv_pool::register_kv_pool_cpu_slots, py::arg("name"),
-          py::arg("tensor"), py::return_value_policy::reference);
     m.attr("SCRATCH_SLOT_BYTES") = kv_pool::SCRATCH_SLOT_BYTES;
     py::class_<kv_pool::ScratchAlloc>(m, "ScratchAlloc", "Scratch slots of one allocation")
         .def_readonly("indices", &kv_pool::ScratchAlloc::indices)
