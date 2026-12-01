@@ -17,7 +17,7 @@ from ..utils.profiler import (
 )
 from ..envs import envs
 from ..torch_ext import Record
-from ..torch_ext import SCRATCH_SLOT_BYTES, Context, GpuTransferDirection, ScratchAlloc
+from ..torch_ext import Context, GpuTransferDirection, ScratchAlloc
 from ..torch_ext import ScratchPool as SlotPool
 from .scratch_pool import FixedAlloc, ScratchPool as FixedPool
 from ..torch_ext import Mem, Storage
@@ -498,7 +498,7 @@ class KVFlow:
             if isinstance(pool, FixedPool):
                 shape, dtype = list(pool.block_shape), str(pool.dtype)
             else:
-                shape, dtype = [SCRATCH_SLOT_BYTES], str(torch.uint8)
+                shape, dtype = [pool.slot_bytes], str(torch.uint8)
             pool_shapes = [
                 {
                     "shape": shape,
