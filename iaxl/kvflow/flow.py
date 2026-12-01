@@ -17,12 +17,13 @@ from ..utils.profiler import (
 )
 from ..envs import envs
 from ..torch_ext import Record
-from ..torch_ext import Context, GpuTransferDirection
+from ..torch_ext import Context, GpuTransferDirection, ScratchAlloc
+from ..torch_ext import ScratchPool as SlotPool
+from .scratch_pool import FixedAlloc, ScratchPool as FixedPool
 from ..torch_ext import Mem, Storage
 from ..torch_ext import task_queue_set_bundles_priority, task_queue_sort_priority_level
 from .. import torch_ext as _iqt
 from ..utils import cuda_available
-from .scratch_pool import ScratchPool
 from ..remote_pool.remote_tensor import RemoteTensor
 
 logger = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ def get_accelerator_device() -> str:
 @dataclass
 class Task:
     ctx: Any = None
-    block_indices: Optional[List[int]] = None  # scratch blocks to release once done
+    allocation: Optional[Union[ScratchAlloc, FixedAlloc]] = None  # release once done
 
     label: str = None
     tensor_key: str = None
@@ -115,7 +116,7 @@ class KVFlow:
 
         self.cache_size_bytes = int(cache_size_gb * 1024**3)
 
-        self.chunk_pool: Optional[ScratchPool] = None
+        self.chunk_pool: Optional[Union[SlotPool, FixedPool]] = None
         self._registered: List[str] = []  # KV pools registered by this instance
         self._pending_puts: Dict[int, Task] = {}
         self._pending_gets: Dict[int, Task] = {}
@@ -176,11 +177,19 @@ class KVFlow:
                 _iqt.register_kv_pool_gpu(name, t, block_dim)
             self._registered.append(name)
         if not self._in_place:
-            first = next(iter(kv_caches.values()))
-            block_shape = tuple(s for d, s in enumerate(first.shape) if d != block_dim)
-            self.chunk_pool = ScratchPool(
-                block_shape, first.dtype, pin_memory=self.device_type not in (None, "cpu")
-            )
+            # The remote_pool daemon has no accelerator and stages one geometry per layer, the
+            # same block shape as the GPU cache it mirrors: a fixed pool keeps its RDMA
+            # descriptor list a single table. Anything with an accelerator stages layers of
+            # different page sizes (block-outermost MLA / indexer / mamba), so it gets the slot
+            # pool.
+            pin = self.device_type is not None
+            if self.device_type is None:
+                first = next(iter(kv_caches.values()))
+                block_shape = tuple(s for d, s in enumerate(first.shape) if d != block_dim)
+                self.chunk_pool = FixedPool(block_shape, first.dtype, pin_memory=pin)
+            else:
+                self.chunk_pool = SlotPool(int(envs.IAXL_SCRATCH_POOL_SIZE_GB * 1024**3), pin_memory=pin)
+            logger.info("%s", self.chunk_pool.status())
 
     def close(self):
         if self.chunk_pool is not None:
@@ -190,9 +199,11 @@ class KVFlow:
             _iqt.unregister_kv_pool(name)
         self._registered.clear()
 
-    def _allocate(self, count: int) -> List[int]:
+    def _allocate(self, count: int, tensor_key: str) -> Union[ScratchAlloc, FixedAlloc]:
+        # Layers may have different page sizes; the pool was registered by name (here or rpc.py).
+        page_bytes = _iqt.get_kv_pool(tensor_key).block_bytes
         rounds, start = 0, 0.0
-        while (blocks := self.chunk_pool.allocate(count)) is None:
+        while (allocation := self.chunk_pool.allocate(count, page_bytes)) is None:
             if not (self._pending_puts or self._pending_gets):
                 raise RuntimeError(f"ScratchPool exhausted: need {count}, {self.chunk_pool.status()}")
             if rounds == 1:
@@ -204,11 +215,12 @@ class KVFlow:
         if rounds > 1:
             logger.warning("ScratchPool exhausted: waited %.3f ms (%d rounds) for %d blocks",
                            (time.perf_counter() - start) * 1e3, rounds, count)
-        return blocks
+        return allocation
 
     def _create_ctx(self, tensor_key: str, direction, description, work_stream):
         # tensor_key must be a registered pool (KVFlow.__init__ or rpc.py); C++ aborts otherwise.
-        cpu_pool = tensor_key if self._in_place else ScratchPool.NAME
+        # Both pool kinds register under the same name, so the C++ side needs no branch.
+        cpu_pool = tensor_key if self._in_place else self.chunk_pool.NAME
         return Context.create(tensor_key, cpu_pool, direction, description, work_stream=work_stream)
 
     @profile_func(
@@ -255,7 +267,8 @@ class KVFlow:
             if self._in_place:
                 blocks = chunk_indices
             else:
-                blocks = self._allocate(num_chunks)
+                allocation = self._allocate(num_chunks, tensor_key)
+                blocks = allocation.indices
                 ctx.xfer_chunks_batch(chunk_indices, blocks)
             ctx.xfer_finish()
 
@@ -264,7 +277,7 @@ class KVFlow:
 
             results[tensor_key] = task = Task(
                 ctx=ctx,
-                block_indices=None if self._in_place else blocks,
+                allocation=None if self._in_place else allocation,
                 label=label,
                 tensor_key=tensor_key,
                 chunk_labels=chunk_labels,
@@ -302,9 +315,9 @@ class KVFlow:
             result.ctx.zip_wait()
             result.ctx = None
 
-            if result.block_indices is not None:
-                self.chunk_pool.release(result.block_indices)
-                result.block_indices = None
+            if result.allocation is not None:
+                self.chunk_pool.release(result.allocation)
+                result.allocation = None
                 del self._pending_puts[id(result)]
 
         return True
@@ -352,7 +365,8 @@ class KVFlow:
                 if stream_sync_on_get and self.device_type is not None:
                     ctx.xfer_wait_cur_stream()
                 first_tensor = False
-            blocks = chunk_indices if self._in_place else self._allocate(num_chunks)
+            allocation = None if self._in_place else self._allocate(num_chunks, tensor_key)
+            blocks = chunk_indices if self._in_place else allocation.indices
             priority = 0 if priorities is None else priorities[tensor_key]
             sort_key = -1 if sort_keys is None else sort_keys[tensor_key]
             ctx.unzip_from_mem(
@@ -369,7 +383,7 @@ class KVFlow:
 
             results[tensor_key] = task = Task(
                 ctx=ctx,
-                block_indices=None if self._in_place else blocks,
+                allocation=None if self._in_place else allocation,
                 label=label,
                 tensor_key=tensor_key,
                 chunk_labels=chunk_labels,
@@ -430,9 +444,9 @@ class KVFlow:
 
             result.ctx = None
 
-            if result.block_indices is not None:
-                self.chunk_pool.release(result.block_indices)
-                result.block_indices = None
+            if result.allocation is not None:
+                self.chunk_pool.release(result.allocation)
+                result.allocation = None
                 del self._pending_gets[id(result)]
 
         return True
@@ -477,14 +491,18 @@ class KVFlow:
             pool_total_tensors = pool_total_bytes = pool_available = pool_in_use = 0
             pool_shapes = []
         else:
-            pool_total_tensors = pool.num_blocks
+            pool_total_tensors = pool.num_slots
             pool_total_bytes = pool.total_bytes()
             pool_available = pool.available_count()
             pool_in_use = pool_total_tensors - pool_available
+            if isinstance(pool, FixedPool):
+                shape, dtype = list(pool.block_shape), str(pool.dtype)
+            else:
+                shape, dtype = [pool.slot_bytes], str(torch.uint8)
             pool_shapes = [
                 {
-                    "shape": list(pool.block_shape),
-                    "dtype": str(pool.dtype),
+                    "shape": shape,
+                    "dtype": dtype,
                     "available": pool_available,
                 }
             ]
