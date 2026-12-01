@@ -6,11 +6,19 @@
 Blocks are handed out as indices into it. No growth: allocate() returns None
 once the pool is exhausted.
 
+One page geometry per pool. The remote_pool daemon uses this: every layer it
+stages has the same block shape as the GPU cache it mirrors, so a fixed pool is
+enough and its NIXL descriptor list stays a single table. Layers of a
+block-outermost model have different page sizes; the C++ side rejects the
+second geometry at the first transfer ("scratch pool geometry differs between
+layers").
+
 allocate()/release() are not thread-safe: call them from one thread only.
 """
 
 import logging
 import math
+from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
 import torch
@@ -19,6 +27,13 @@ from .. import torch_ext as _iqt
 from ..envs import envs
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class FixedAlloc:
+    """Handle returned by allocate(); give it back to release() unchanged."""
+
+    indices: List[int]
 
 
 class ScratchPool:
@@ -42,14 +57,19 @@ class ScratchPool:
         _iqt.unregister_kv_pool(self.NAME)
 
     @property
+    def num_slots(self) -> int:
+        return self.num_blocks
+
+    @property
     def num_blocks(self) -> int:
         return self.pool.shape[0]
 
     def block(self, idx: int) -> torch.Tensor:
         return _iqt.block_tensor(self.pool, self.NAME, idx)
 
-    def allocate(self, count: int, shape: Optional[Sequence[int]] = None,
-                 dtype: Optional[torch.dtype] = None) -> Optional[List[int]]:
+    def allocate(self, count: int, page_bytes: Optional[int] = None) -> Optional[FixedAlloc]:
+        # page_bytes is the caller's uniform signature; this pool serves one geometry, whose
+        # size is fixed at construction.
         free = self._free
         if count > len(free):
             return None
@@ -57,13 +77,13 @@ class ScratchPool:
         idx = free[cut:]
         del free[cut:]
         self._allocate_count += count
-        return idx
+        return FixedAlloc(idx)
 
-    def release(self, indices: List[int]):
-        self._free.extend(indices)
-        self._release_count += len(indices)
+    def release(self, allocation: FixedAlloc):
+        self._free.extend(allocation.indices)
+        self._release_count += len(allocation.indices)
 
-    def available_count(self, shape: Optional[Sequence[int]] = None, dtype: Optional[torch.dtype] = None) -> int:
+    def available_count(self) -> int:
         return len(self._free)
 
     def total_count(self, shape: Optional[Sequence[int]] = None, dtype: Optional[torch.dtype] = None) -> int:
