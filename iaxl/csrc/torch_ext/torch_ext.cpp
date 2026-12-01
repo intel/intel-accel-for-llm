@@ -121,6 +121,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              "The transfers submitted to this context from now on start once the transfers\n"
              "submitted to `other` so far are complete, whichever engines run them (async)",
              py::arg("other"), py::call_guard<py::gil_scoped_release>())
+        .def("stream_wait_xfer", &Context::stream_wait_xfer,
+             "The work submitted to `stream` from now on starts once the transfers submitted so\n"
+             "far (xfer_finish called) are complete, whichever engine runs them; the host only\n"
+             "waits for the transfer thread to have issued them",
+             py::arg("stream"))
         .def(
             "xfer_chunks_batch",
             [](Context &ctx, const torch::Tensor &chunk_indices,

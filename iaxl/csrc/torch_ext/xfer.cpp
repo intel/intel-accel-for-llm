@@ -139,3 +139,23 @@ void Context::xfer_after(Context &other) {
     });
 }
 
+void Context::stream_wait_xfer(pybind11::object stream) {
+    PROFILE_SCOPE_FMT("stream_wait_xfer(%s)", name_.c_str());
+    IAXL_CHECK(xfer_last_future_.valid(), "stream_wait_xfer: xfer_finish must be called first");
+    // event_ is recorded behind the transfers by this context's thread (xfer_finish), so the
+    // host must wait for the thread to get there before a stream can wait on it. With CUDA
+    // copies that wait is short: the thread only issues work and never waits for the GPU.
+    //
+    // A flag polled by the stream (cuStreamWaitValue) would let the thread signal later and
+    // spare the host even this wait, but such an ordering is invisible to CUDA (see the API
+    // docs): copies that the thread issued after the stream's wait were scheduled behind it
+    // in a shared hardware queue, which deadlocked under load. An event keeps the dependency
+    // visible to the scheduler.
+    xfer_last_future_.wait();
+    if (ops_->copy_wait) { // DSA copies are on no stream: only the host can wait for them
+        PROFILE_SCOPE_FMT("copy_wait(%s,stream=%llu)", name_.c_str(), stream_id_);
+        ops_->copy_wait(xctx_);
+    }
+    ops_->stream_wait_event(kv_xfer::extract_stream(stream), event_);
+}
+

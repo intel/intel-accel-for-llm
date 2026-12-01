@@ -28,6 +28,8 @@ void event_destroy(event_t) {}
 
 void event_synchronize(event_t) {}
 
+void stream_wait_event(stream_t, event_t) {}
+
 stream_t extract_stream(pybind11::object stream) {
     if (!stream.is_none()) {
         throw std::invalid_argument("CPU transfers do not accept accelerator streams");

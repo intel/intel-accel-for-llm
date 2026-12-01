@@ -204,6 +204,8 @@ void event_synchronize(event_t event) {
         std::this_thread::yield();
 }
 
+void stream_wait_event(stream_t, event_t event) { event_synchronize(event); }
+
 void context_destroy(context_t ctx) { delete as_ctx(ctx); }
 
 unsigned long long context_stream_id(context_t) { return 0; }
@@ -260,10 +262,10 @@ void copy_chunk(context_t ctx, char *cpu_base, int64_t chunk_index, bool h2d) {
 
 const Ops &rdma_ops() {
     static const Ops ops{rdma::event_acquire,         rdma::event_release,          rdma::event_synchronize,
-                         rdma::context_destroy,       rdma::context_stream_id,      rdma::context_same_stream,
-                         rdma::copy_chunk,            rdma::copy_chunks_batch,      rdma::context_record_event,
-                         rdma::context_work_wait_event, rdma::context_cur_wait_event, rdma::context_work_wait_cur,
-                         rdma::context_sync_cur,      nullptr};
+                         rdma::stream_wait_event,     rdma::context_destroy,        rdma::context_stream_id,
+                         rdma::context_same_stream,   rdma::copy_chunk,             rdma::copy_chunks_batch,
+                         rdma::context_record_event,  rdma::context_work_wait_event, rdma::context_cur_wait_event,
+                         rdma::context_work_wait_cur, rdma::context_sync_cur,       nullptr};
     return ops;
 }
 

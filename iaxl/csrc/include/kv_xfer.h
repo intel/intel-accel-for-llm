@@ -21,6 +21,8 @@ event_t event_create();
 void event_destroy(event_t event);
 
 void event_synchronize(event_t event);
+// The work submitted to `stream` from now on starts once `event` (already recorded) is done.
+void stream_wait_event(stream_t stream, event_t event);
 
 stream_t extract_stream(pybind11::object stream);
 event_t wait_stream_from_py(pybind11::object stream);
@@ -68,6 +70,7 @@ struct Ops {
     event_t (*event_acquire)();
     void (*event_release)(event_t);
     void (*event_synchronize)(event_t);
+    void (*stream_wait_event)(stream_t, event_t);
     void (*context_destroy)(context_t);
     unsigned long long (*context_stream_id)(context_t);
     bool (*context_same_stream)(context_t);
@@ -85,14 +88,14 @@ struct Ops {
 
 inline const Ops &gpu_ops() {
     static const Ops ops{event_acquire,         event_release,          event_synchronize,
-                         context_destroy,       context_stream_id,      context_same_stream,
-                         copy_chunk,            copy_chunks_batch,      context_record_event,
-                         context_work_wait_event, context_cur_wait_event, context_work_wait_cur,
-                         context_sync_cur,
+                         stream_wait_event,     context_destroy,        context_stream_id,
+                         context_same_stream,   copy_chunk,             copy_chunks_batch,
+                         context_record_event,  context_work_wait_event, context_cur_wait_event,
+                         context_work_wait_cur, context_sync_cur,
 #if defined(CUDA_SUPPORT) && defined(DSA_SUPPORT)
-                         dsa_copy_wait
+                         dsa_copy_wait,
 #else
-                         nullptr
+                         nullptr,
 #endif
     };
     return ops;

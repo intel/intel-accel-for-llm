@@ -81,6 +81,10 @@ class Context {
     // to `other` so far are complete, whichever threads and engines run them. Lets a load into
     // GPU blocks follow a save of them (H2D and D2H run on separate threads and overlap).
     void xfer_after(Context &other);
+    // The work submitted to `stream` from now on starts once the transfers submitted to this
+    // context so far (xfer_finish() called) are complete, whichever engine runs them. The host
+    // waits only for this context's thread to have issued them, not for the GPU.
+    void stream_wait_xfer(pybind11::object stream);
 
     void zip_to_mem(kv_pool::Mem &mem, const std::string &label, const std::string &tensor_key,
                     const std::vector<std::string> &chunk_labels,
