@@ -53,9 +53,12 @@ struct KVPool {
     int64_t outer_dims = 0;       // prod(shape[:chunk_dim])
     int64_t inner_size = 0;       // elem_size * prod(shape[chunk_dim+1:])
     int64_t chunk_stride = 0;     // bytes between neighbouring blocks (>= inner_size for packed pages)
-    int64_t outer_block_size = 0; // num_blocks * chunk_stride for packed pages
+    int64_t outer_block_size = 0; // byte extent of one outer-dimension region
     int64_t block_bytes = 0;      // outer_dims * inner_size
-    size_t total_bytes = 0;
+    size_t total_bytes = 0;       // byte extent touched by this view
+    // DSA maps the underlying storage once; views into it share that root mapping.
+    uintptr_t storage_base = 0;
+    size_t storage_bytes = 0;
     // Slot pool ("scratch"): blocks are slot_bytes slots and a staged block of any size
     // occupies cdiv(block_bytes, slot_bytes) consecutive slots. 0 for every other pool.
     int64_t slot_bytes = 0;

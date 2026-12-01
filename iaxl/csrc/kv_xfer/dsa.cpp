@@ -29,48 +29,52 @@ using kv_pool::PoolDevice;
 // Serialises batch submission and mapping release; dsa_memcpy_batch_wait() needs no lock.
 static std::mutex dsa_context_mutex;
 
-// One GDRCopy mapping per KV pool base: re-pinning on every copy overflowed libgdrapi's handles.
+// One GDRCopy mapping per underlying storage: packed layer views share the same allocation.
 struct DsaRegion {
     void *bar_base = nullptr;
+    size_t bytes = 0;
     int refs = 0;
 };
 static std::mutex dsa_region_mutex;
-static std::unordered_map<uintptr_t, DsaRegion> dsa_regions; // by KV pool base
+static std::unordered_map<uintptr_t, DsaRegion> dsa_regions; // by storage base
 
 // kv_pool hooks: called with the registry lock held, so never call back into kv_pool here.
 static void dsa_on_register(const KVPool &p) {
     if (!envs.IAXL_DSA_GD_ENABLE || p.device != PoolDevice::GPU)
         return;
     std::lock_guard<std::mutex> lock(dsa_region_mutex);
-    auto [it, inserted] = dsa_regions.try_emplace(p.base);
+    auto [it, inserted] = dsa_regions.try_emplace(p.storage_base);
     it->second.refs++;
-    if (!inserted)
+    if (!inserted) {
+        IAXL_CHECK(it->second.bytes == p.storage_bytes, "DSA storage size changed");
         return;
+    }
     void *bar_base = nullptr;
-    const bool mapped = dsa_gd_default_register(p.base, p.total_bytes) == 0 &&
-                        dsa_gd_default_gpu_bar_addr(p.base, p.total_bytes, &bar_base) == 0;
+    const bool mapped = dsa_gd_default_register(p.storage_base, p.storage_bytes) == 0 &&
+                        dsa_gd_default_gpu_bar_addr(p.storage_base, p.storage_bytes, &bar_base) == 0;
     if (!mapped)
         fprintf(stderr,
-                "dsa: GDRCopy cannot map KV pool %s (%zu bytes); the GPU BAR1 may be smaller "
-                "than the KV cache. Set IAXL_DSA_GD_ENABLE=0 to copy with CUDA instead.\n",
-                p.name.c_str(), p.total_bytes);
+                "dsa: GDRCopy cannot map KV storage for pool %s (%zu bytes); the GPU BAR1 may be "
+                "smaller than the KV cache. Set IAXL_DSA_GD_ENABLE=0 to copy with CUDA instead.\n",
+                p.name.c_str(), p.storage_bytes);
     IAXL_CHECK(mapped, "dsa: KV pool registration failed");
     it->second.bar_base = bar_base;
+    it->second.bytes = p.storage_bytes;
 }
 
 static void dsa_on_unregister(const KVPool &p) {
     if (!envs.IAXL_DSA_GD_ENABLE || p.device != PoolDevice::GPU)
         return;
     std::lock_guard<std::mutex> lock(dsa_region_mutex);
-    auto it = dsa_regions.find(p.base);
-    IAXL_CHECK(it != dsa_regions.end(), "dsa: GPU KV pool was not registered");
+    auto it = dsa_regions.find(p.storage_base);
+    IAXL_CHECK(it != dsa_regions.end(), "dsa: GPU KV storage was not registered");
     if (--it->second.refs > 0)
         return;
     // Wait for in-flight DSA batches before the mapping goes away.
     std::lock_guard<std::mutex> submit_lock(dsa_context_mutex);
     dsa_memcpy_batch_wait(UINT64_MAX);
-    IAXL_CHECK(dsa_gd_default_unregister(p.base, p.total_bytes) == 0,
-               "dsa: KV pool mapping not found");
+    IAXL_CHECK(dsa_gd_default_unregister(p.storage_base, p.storage_bytes) == 0,
+               "dsa: KV storage mapping not found");
     dsa_regions.erase(it);
 }
 
@@ -78,10 +82,11 @@ void dsa_install_pool_hooks() { kv_pool::add_pool_hooks({dsa_on_register, dsa_on
 
 void *dsa_gpu_bar_base(char *gpu_base) {
     std::lock_guard<std::mutex> lock(dsa_region_mutex);
-    auto it = dsa_regions.find(reinterpret_cast<uintptr_t>(gpu_base));
-    if (it == dsa_regions.end())
-        return nullptr;
-    return it->second.bar_base;
+    const uintptr_t ptr = reinterpret_cast<uintptr_t>(gpu_base);
+    for (const auto &[base, region] : dsa_regions)
+        if (ptr >= base && ptr - base < region.bytes)
+            return static_cast<char *>(region.bar_base) + (ptr - base);
+    return nullptr;
 }
 
 bool dsa_copy_chunks_batch(char *gpu_bar_base, int64_t chunk_stride, int64_t outer_dims,
