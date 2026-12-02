@@ -222,6 +222,11 @@ const KVPool &register_kv_pool_remote(std::string name, const std::string &peer,
                                       int64_t chunk_stride) {
     KVPool p = make_kv_pool(base, PoolDevice::Remote, dev_id, shape, elem_size, dtype, chunk_dim,
                             chunk_stride);
+    // outer_block_size is derived as num_blocks * inner_size, which only describes a strided
+    // buffer when a block is one segment. A strided multi-segment block would address the wrong
+    // place, so reject it instead of transferring the wrong bytes.
+    IAXL_CHECK(p.outer_dims == 1 || p.chunk_stride == p.inner_size,
+               "a strided remote pool must have outer_dims == 1");
     p.name = std::move(name);
     p.peer = peer;
     return register_kv_pool(std::move(p));

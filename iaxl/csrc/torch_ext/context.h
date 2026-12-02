@@ -53,9 +53,10 @@ class Context {
             TORCH_CHECK(false, "RDMA (remote_pool) needs NIXL, which DEVICE=cpu builds do not link");
 #else
             ctx.ops_ = &kv_xfer::rdma_ops();
-            // RDMA keeps this pointer, so pass the stable registry entry rather than the movable
-            // Context member.
-            ctx.xctx_ = kv_xfer::rdma_context_create(p, cpu_pool);
+            // Pass the staging view: its num_blocks already counts the starts whose whole page
+            // fits, so the descriptor list needs no arithmetic of its own. XferContext keeps a
+            // copy, because `ctx` is moved into its holder and this member's address changes.
+            ctx.xctx_ = kv_xfer::rdma_context_create(p, ctx.cpu_pool_);
 #endif
         } else {
             ctx.ops_ = &kv_xfer::gpu_ops();
