@@ -77,7 +77,7 @@ struct Rdma {
 
 struct XferContext {
     const KVPool *remote;
-    const KVPool *local;
+    KVPool local;   // by value: the staging view belongs to the Context, which may be moved
     nixlDlistH *remote_dlist;
     nixlDlistH *local_dlist;
 };
@@ -139,11 +139,11 @@ nixlDlistH *local_dlist(Rdma &r, const KVPool &local, const KVPool &remote) {
         if (sd.outer_dims == od && sd.inner_size == is)
             return sd.handle;
 
-    // A page spans slots_per_page staging blocks (a slot pool's block is one slot) and carries
-    // od sub-blocks, so the whole page is od * is bytes. Only the starts whose page still fits
-    // inside the pool get a descriptor; same arithmetic as KVPool::staging_for().
-    const int64_t slots_per_page = (od * is + local.block_bytes - 1) / local.block_bytes;
-    const int64_t num_starts = local.num_blocks - slots_per_page + 1;
+    // `local` is the staging view: num_blocks already counts only the starts whose whole page
+    // fits, and block_bytes is the page length. KVPool::staging_for() owns that arithmetic.
+    IAXL_CHECK(local.block_bytes == od * is,
+               "staging view does not match the remote page geometry");
+    const int64_t num_starts = local.num_blocks;
     nixl_xfer_dlist_t descs(DRAM_SEG, num_starts * od);
     for (int64_t b = 0; b < num_starts; b++)
         for (int64_t o = 0; o < od; o++)
@@ -235,7 +235,7 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
     Rdma &r = Rdma::get();
     XferContext *x = as_ctx(ctx);
     const KVPool &remote = *x->remote;
-    const KVPool &local = *x->local;
+    const KVPool &local = x->local;
     const size_t n = chunk_indices.size();
     if (n == 0)
         return;
@@ -282,17 +282,17 @@ const Ops &rdma_ops() {
     return ops;
 }
 
-context_t rdma_context_create(const KVPool &remote, const KVPool &local) {
+context_t rdma_context_create(const KVPool &remote, const KVPool &local_view) {
     IAXL_CHECK(remote.device == PoolDevice::Remote, "rdma_context_create: pool is not remote");
     Rdma &r = Rdma::get();
     // local_dlist() can throw; hold the context in a unique_ptr so a failure does not leak it.
     auto x = std::make_unique<XferContext>(
-        XferContext{&remote, &local, nullptr, nullptr});
+        XferContext{&remote, local_view, nullptr, nullptr});
     {
         std::lock_guard<std::mutex> lock(r.mu);
         x->remote_dlist = reg_of(r, remote).dlist;
     }
-    x->local_dlist = local_dlist(r, local, remote);
+    x->local_dlist = local_dlist(r, x->local, remote);
     return x.release();
 }
 
