@@ -285,15 +285,13 @@ const Ops &rdma_ops() {
 context_t rdma_context_create(const KVPool &remote, const KVPool &local_view) {
     IAXL_CHECK(remote.device == PoolDevice::Remote, "rdma_context_create: pool is not remote");
     Rdma &r = Rdma::get();
-    // local_dlist() can throw; hold the context in a unique_ptr so a failure does not leak it.
-    auto x = std::make_unique<XferContext>(
-        XferContext{&remote, local_view, nullptr, nullptr});
+    XferContext *x = new XferContext{&remote, local_view, nullptr, nullptr};
     {
         std::lock_guard<std::mutex> lock(r.mu);
         x->remote_dlist = reg_of(r, remote).dlist;
     }
     x->local_dlist = local_dlist(r, x->local, remote);
-    return x.release();
+    return x;
 }
 
 } // namespace kv_xfer
