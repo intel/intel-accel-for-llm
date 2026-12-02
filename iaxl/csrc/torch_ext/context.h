@@ -54,8 +54,11 @@ class Context {
 #else
             ctx.ops_ = &kv_xfer::rdma_ops();
             // RDMA keeps this pointer, so pass the stable registry entry rather than the movable
-            // Context member. Slot-pool staging views are for the local GPU path only.
-            IAXL_CHECK(cpu_pool.slot_bytes == 0, "RDMA staging requires a fixed-geometry CPU pool");
+            // Context member. A fixed-geometry CPU pool is required: the RDMA descriptor list is
+            // built one block per page, so a staging block that is smaller than the page would
+            // transfer only its first chunk.
+            IAXL_CHECK(cpu_pool.block_bytes == p.block_bytes,
+                       "RDMA staging requires a CPU pool whose block matches the page");
             ctx.xctx_ = kv_xfer::rdma_context_create(p, cpu_pool);
 #endif
         } else {
