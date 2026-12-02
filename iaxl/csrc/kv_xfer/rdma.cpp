@@ -40,11 +40,18 @@ using kv_pool::PoolDevice;
 
 namespace {
 
+// One CPU-side descriptor list per (outer_dims, inner_size): packed layouts stage pages of
+// several sizes through one pool, and a table built for one geometry cannot address another.
+struct StagingDlist {
+    int64_t outer_dims = 0;
+    int64_t inner_size = 0;
+    nixlDlistH *handle = nullptr;
+};
+
 // NIXL state of one registered buffer; pools sharing a base (hybrid layers) share it.
 struct Reg {
-    nixlDlistH *dlist = nullptr; // Remote: VRAM descs; CPU: DRAM descs, built at first transfer
-    int64_t outer_dims = 0;      // sub-block geometry of a CPU dlist
-    int64_t inner_size = 0;
+    nixlDlistH *dlist = nullptr;          // Remote: VRAM descs, one per buffer
+    std::vector<StagingDlist> staging;    // CPU: DRAM descs, one per page geometry
     int refs = 0;
 };
 
@@ -110,6 +117,8 @@ void on_unregister(const KVPool &p) {
         return;
     if (it->second.dlist)
         NIXL_CHECK(r.agent().releasedDlistH(it->second.dlist));
+    for (auto &sd : it->second.staging)
+        NIXL_CHECK(r.agent().releasedDlistH(sd.handle));
     r.regs.erase(it);
 }
 
@@ -119,28 +128,34 @@ Reg &reg_of(Rdma &r, const KVPool &p) {
     return it->second;
 }
 
-// The CPU pool's descriptor list splits every block into the remote's outer_dims
-// sub-blocks of inner_size bytes, so it is built once the first remote pool is known.
+// The CPU pool's descriptor list splits every block into the remote's outer_dims sub-blocks of
+// inner_size bytes. Packed layers reach one pool with several page sizes, so each geometry gets
+// its own table, built on first use and cached on the pool.
 nixlDlistH *local_dlist(Rdma &r, const KVPool &local, const KVPool &remote) {
     std::lock_guard<std::mutex> lock(r.mu);
     Reg &reg = reg_of(r, local);
-    if (reg.dlist) {
-        IAXL_CHECK(reg.outer_dims == remote.outer_dims && reg.inner_size == remote.inner_size,
-                   "scratch pool geometry differs between layers");
-        return reg.dlist;
-    }
     const int64_t od = remote.outer_dims, is = remote.inner_size;
-    nixl_xfer_dlist_t descs(DRAM_SEG, local.num_blocks * od);
-    for (int64_t b = 0; b < local.num_blocks; b++)
+    for (const auto &sd : reg.staging)
+        if (sd.outer_dims == od && sd.inner_size == is)
+            return sd.handle;
+
+    // A page spans slots_per_page staging blocks (a slot pool's block is one slot) and carries
+    // od sub-blocks, so the whole page is od * is bytes. Only the starts whose page still fits
+    // inside the pool get a descriptor; same arithmetic as KVPool::staging_for().
+    const int64_t slots_per_page = (od * is + local.block_bytes - 1) / local.block_bytes;
+    const int64_t num_starts = local.num_blocks - slots_per_page + 1;
+    nixl_xfer_dlist_t descs(DRAM_SEG, num_starts * od);
+    for (int64_t b = 0; b < num_starts; b++)
         for (int64_t o = 0; o < od; o++)
             descs[b * od + o] =
                 nixlBasicDesc(reinterpret_cast<uintptr_t>(local.block_ptr(b)) + o * is, is, 0);
-    NIXL_CHECK(r.agent().prepXferDlist(NIXL_INIT_AGENT, descs, reg.dlist, &r.opt));
-    reg.outer_dims = od;
-    reg.inner_size = is;
-    fprintf(stderr, "[kv_xfer/rdma] pool %s: %ld blocks x %ld descs of %ld B\n",
-            local.name.c_str(), local.num_blocks, od, is);
-    return reg.dlist;
+    nixlDlistH *handle = nullptr;
+    NIXL_CHECK(r.agent().prepXferDlist(NIXL_INIT_AGENT, descs, handle, &r.opt));
+    reg.staging.push_back({od, is, handle});
+    fprintf(stderr,
+            "[kv_xfer/rdma] pool %s: %ld starts x %ld sub-blocks of %ld B (geometry %zu)\n",
+            local.name.c_str(), num_starts, od, is, reg.staging.size());
+    return handle;
 }
 
 } // namespace
@@ -270,13 +285,15 @@ const Ops &rdma_ops() {
 context_t rdma_context_create(const KVPool &remote, const KVPool &local) {
     IAXL_CHECK(remote.device == PoolDevice::Remote, "rdma_context_create: pool is not remote");
     Rdma &r = Rdma::get();
-    XferContext *x = new XferContext{&remote, &local, nullptr, nullptr};
+    // local_dlist() can throw; hold the context in a unique_ptr so a failure does not leak it.
+    auto x = std::make_unique<XferContext>(
+        XferContext{&remote, &local, nullptr, nullptr});
     {
         std::lock_guard<std::mutex> lock(r.mu);
         x->remote_dlist = reg_of(r, remote).dlist;
     }
     x->local_dlist = local_dlist(r, local, remote);
-    return x;
+    return x.release();
 }
 
 } // namespace kv_xfer
