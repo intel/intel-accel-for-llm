@@ -59,9 +59,6 @@ struct KVPool {
     // DSA maps the underlying storage once; views into it share that root mapping.
     uintptr_t storage_base = 0;
     size_t storage_bytes = 0;
-    // Slot pool ("scratch"): blocks are slot_bytes slots and a staged block of any size
-    // occupies cdiv(block_bytes, slot_bytes) consecutive slots. 0 for every other pool.
-    int64_t slot_bytes = 0;
 
     // Hot path, no bounds checks.
     char *block_ptr(int64_t idx, int64_t o = 0) const {
@@ -79,11 +76,10 @@ struct KVPool {
 
     // Entry-point checks (caller thread), done once per call.
     void check_indices(const std::vector<int64_t> &idx) const;
-    void check_same_block_geometry(const KVPool &other) const;
 
-    // This CPU pool as staging for blocks of `kv`: itself when the geometry matches, or for a
-    // slot pool a view whose block is kv.block_bytes long, starts at any slot and must not run
-    // past the last slot.
+    // This CPU pool as staging for blocks of `kv`: a view whose block is kv.block_bytes long and
+    // starts at any slot of this pool without running past the last one. A fixed pool whose block
+    // already equals the page returns an equivalent view.
     KVPool staging_for(const KVPool &kv) const;
 
     // ptrs[i] = block_ptr(idx[i]); only at the Ops::copy_chunks_batch boundary.
@@ -114,8 +110,6 @@ void add_pool_hooks(const PoolHooks &hooks);
 // cpu/gpu: validates device and geometry, records pinned, keeps `t` alive until unregistered.
 // Packed views are supported on chunk_dim 0; the tensor supplies its own chunk stride.
 const KVPool &register_kv_pool_cpu(std::string name, const torch::Tensor &t, int chunk_dim = 0);
-// A contiguous [num_slots, slot_bytes] uint8 tensor as a slot pool (see KVPool::slot_bytes).
-const KVPool &register_kv_pool_cpu_slots(std::string name, const torch::Tensor &t);
 const KVPool &register_kv_pool_gpu(std::string name, const torch::Tensor &t, int chunk_dim);
 const KVPool &register_kv_pool_remote(std::string name, const std::string &peer, uintptr_t base,
                                       const std::vector<int64_t> &shape, int64_t elem_size,
