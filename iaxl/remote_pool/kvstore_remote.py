@@ -80,7 +80,10 @@ class KVStoreRemote:
         if kv_caches is not None:
             layers = {
                 n: {"base": t.data_ptr(), "shape": list(t.shape),
-                    "dtype": str(t.dtype).split(".")[-1], "dev_id": t.get_device()}
+                    "dtype": str(t.dtype).split(".")[-1], "dev_id": t.get_device(),
+                    # Packed block-outermost layouts space blocks farther apart than one page;
+                    # without this the daemon would address them as if they were contiguous.
+                    "chunk_stride": t.stride(block_dim) * t.element_size()}
                 for n, t in kv_caches.items()
             }
             self.rpc.call(rpc.REGISTER_KV_CACHES, rpc.pack_json({
