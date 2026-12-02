@@ -19,7 +19,6 @@ from ..envs import envs
 from ..torch_ext import Record
 from ..torch_ext import Context, GpuTransferDirection, ScratchAlloc
 from ..torch_ext import ScratchPool as SlotPool
-from .scratch_pool import FixedAlloc, ScratchPool as FixedPool
 from ..torch_ext import Mem, Storage
 from ..torch_ext import task_queue_set_bundles_priority, task_queue_sort_priority_level
 from .. import torch_ext as _iqt
@@ -45,7 +44,7 @@ def get_accelerator_device() -> str:
 @dataclass
 class Task:
     ctx: Any = None
-    allocation: Optional[Union[ScratchAlloc, FixedAlloc]] = None  # release once done
+    allocation: Optional[ScratchAlloc] = None  # release once done
 
     label: str = None
     tensor_key: str = None
@@ -116,7 +115,7 @@ class KVFlow:
 
         self.cache_size_bytes = int(cache_size_gb * 1024**3)
 
-        self.chunk_pool: Optional[Union[SlotPool, FixedPool]] = None
+        self.chunk_pool: Optional[SlotPool] = None
         self._registered: List[str] = []  # KV pools registered by this instance
         self._pending_puts: Dict[int, Task] = {}
         self._pending_gets: Dict[int, Task] = {}
@@ -177,18 +176,12 @@ class KVFlow:
                 _iqt.register_kv_pool_gpu(name, t, block_dim)
             self._registered.append(name)
         if not self._in_place:
-            # The remote_pool daemon has no accelerator and stages one geometry per layer, the
-            # same block shape as the GPU cache it mirrors: a fixed pool keeps its RDMA
-            # descriptor list a single table. Anything with an accelerator stages layers of
-            # different page sizes (block-outermost MLA / indexer / mamba), so it gets the slot
-            # pool.
+            # One slot pool for every layer, on the daemon as well as on an accelerator: packed
+            # layers stage pages of several sizes, so a fixed-geometry pool cannot serve them.
+            # The RDMA path keeps one descriptor list per page geometry, which the slot pool's
+            # per-layer staging view supplies.
             pin = self.device_type is not None
-            if self.device_type is None:
-                first = next(iter(kv_caches.values()))
-                block_shape = tuple(s for d, s in enumerate(first.shape) if d != block_dim)
-                self.chunk_pool = FixedPool(block_shape, first.dtype, pin_memory=pin)
-            else:
-                self.chunk_pool = SlotPool(int(envs.IAXL_SCRATCH_POOL_SIZE_GB * 1024**3), pin_memory=pin)
+            self.chunk_pool = SlotPool(int(envs.IAXL_SCRATCH_POOL_SIZE_GB * 1024**3), pin_memory=pin)
             logger.info("%s", self.chunk_pool.status())
 
     def close(self):
@@ -199,7 +192,7 @@ class KVFlow:
             _iqt.unregister_kv_pool(name)
         self._registered.clear()
 
-    def _allocate(self, count: int, tensor_key: str) -> Union[ScratchAlloc, FixedAlloc]:
+    def _allocate(self, count: int, tensor_key: str) -> ScratchAlloc:
         # Layers may have different page sizes; the pool was registered by name (here or rpc.py).
         page_bytes = _iqt.get_kv_pool(tensor_key).block_bytes
         rounds, start = 0, 0.0
@@ -495,10 +488,7 @@ class KVFlow:
             pool_total_bytes = pool.total_bytes()
             pool_available = pool.available_count()
             pool_in_use = pool_total_tensors - pool_available
-            if isinstance(pool, FixedPool):
-                shape, dtype = list(pool.block_shape), str(pool.dtype)
-            else:
-                shape, dtype = [pool.slot_bytes], str(torch.uint8)
+            shape, dtype = [pool.slot_bytes], str(torch.uint8)
             pool_shapes = [
                 {
                     "shape": shape,
