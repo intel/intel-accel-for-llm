@@ -23,7 +23,7 @@ ScratchPool::ScratchPool(size_t bytes, bool pin_memory) {
                           torch::TensorOptions().dtype(torch::kUInt8).pinned_memory(pin_memory));
     IAXL_CHECK(!pin_memory || t.is_pinned(), "ScratchPool: pin_memory=true did not take effect");
     // The registry keeps the tensor alive until close().
-    register_kv_pool_cpu_slots(NAME, t);
+    register_kv_pool_cpu(NAME, t);
     num_slots_ = num_slots;
     free_.emplace(0, num_slots);
 }
