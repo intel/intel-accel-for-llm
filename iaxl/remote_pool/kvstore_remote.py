@@ -69,11 +69,22 @@ class KVStoreRemote:
         if kv_caches is not None:
             # rkeys ride along with our metadata. Hybrid layers of different groups
             # share one buffer: register it once, as the daemon loads each region once.
+            # Register the whole storage, not the layer view: on a block-outermost
+            # layout a view is strided (its page is one tile of many), so NIXL would
+            # reject it as non-contiguous and numel would cover only a slice of the
+            # tile. The storage spans every tile, and untyped_storage() shares one
+            # Python object per buffer, so its data_ptr() is a stable dedup key.
             registered = set()
             for t in kv_caches.values():
-                if t.data_ptr() not in registered:
-                    registered.add(t.data_ptr())
-                    self.xfer.register_memory(t)
+                storage = t.untyped_storage()
+                if storage.data_ptr() in registered:
+                    continue
+                registered.add(storage.data_ptr())
+                # A flat view over the whole storage is contiguous, so NIXL takes it
+                # as an ordinary tensor and infers the memory type itself.
+                flat = torch.tensor([], dtype=torch.uint8, device=t.device).set_(
+                    storage, 0, (storage.nbytes(),), (1,))
+                self.xfer.register_memory(flat)
         self.xfer.connect(self.peer, ip, port, timeout_s=envs.IAXL_API_TIMEOUT)
         self.rpc.handshake()
 
