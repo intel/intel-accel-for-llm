@@ -31,7 +31,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_readonly("name", &kv_pool::KVPool::name)
         .def_readonly("base", &kv_pool::KVPool::base)
         .def_readonly("shape", &kv_pool::KVPool::shape)
-        .def_readonly("chunk_dim", &kv_pool::KVPool::chunk_dim)
         .def_readonly("elem_size", &kv_pool::KVPool::elem_size)
         .def_readonly("num_blocks", &kv_pool::KVPool::num_blocks)
         .def_readonly("page_bytes", &kv_pool::KVPool::page_bytes)
@@ -50,7 +49,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("ptr"));
 
     m.def("register_kv_pool_cpu", &kv_pool::register_kv_pool_cpu, py::arg("name"), py::arg("tensor"),
-          py::arg("chunk_dim") = 0, py::return_value_policy::reference);
+          py::return_value_policy::reference);
     m.attr("SCRATCH_SLOT_BYTES") = kv_pool::SCRATCH_SLOT_BYTES;
     py::class_<kv_pool::ScratchAlloc>(m, "ScratchAlloc", "Scratch slots of one allocation")
         .def_readonly("indices", &kv_pool::ScratchAlloc::indices)
@@ -68,18 +67,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("total_bytes", &kv_pool::ScratchPool::total_bytes)
         .def("status", &kv_pool::ScratchPool::status);
     m.def("register_kv_pool_gpu", &kv_pool::register_kv_pool_gpu, py::arg("name"),
-          py::arg("tensor"), py::arg("chunk_dim"), py::return_value_policy::reference);
+          py::arg("tensor"), py::return_value_policy::reference);
     m.def(
         "register_kv_pool_remote",
         [](std::string name, const std::string &peer, uintptr_t base, const std::vector<int64_t> &shape,
-           int64_t elem_size, at::ScalarType dtype, int dev_id, int chunk_dim,
+           int64_t elem_size, at::ScalarType dtype, int dev_id,
            int64_t chunk_stride) -> const kv_pool::KVPool & {
             return kv_pool::register_kv_pool_remote(std::move(name), peer, base, shape, elem_size,
-                                                    static_cast<int32_t>(dtype), dev_id, chunk_dim,
+                                                    static_cast<int32_t>(dtype), dev_id,
                                                     chunk_stride);
         },
         py::arg("name"), py::arg("peer"), py::arg("base"), py::arg("shape"), py::arg("elem_size"),
-        py::arg("dtype"), py::arg("dev_id"), py::arg("chunk_dim"), py::arg("chunk_stride") = 0,
+        py::arg("dtype"), py::arg("dev_id"), py::arg("chunk_stride") = 0,
         py::return_value_policy::reference);
     m.def("unregister_kv_pool", &kv_pool::unregister_kv_pool, py::arg("name"));
     m.def("get_kv_pool", &kv_pool::get_kv_pool, py::arg("name"), py::return_value_policy::reference);
