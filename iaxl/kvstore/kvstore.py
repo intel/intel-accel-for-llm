@@ -57,7 +57,6 @@ class KVStoreLocal:
     def __init__(
         self,
         model_name: str,
-        block_dim: Optional[int] = None,
         kv_caches: Optional[Mapping[str, Union[torch.Tensor, RemoteTensor]]] = None,
         layer_names: Optional[List[str]] = None,
         rank: int = 0,
@@ -69,8 +68,6 @@ class KVStoreLocal:
                 "At least one of kv_caches or layer_names must be provided"
             )
 
-        if kv_caches is not None and block_dim is None:
-            raise ValueError("block_dim is required when kv_caches is provided")
 
         if kv_caches is not None and layer_names is not None:
             kv_keys = set(kv_caches.keys())
@@ -81,7 +78,6 @@ class KVStoreLocal:
                 )
 
         self.kv_caches = kv_caches
-        self.block_dim = block_dim
         self.rank = rank
         self.tp_size = tp_size
 
@@ -104,13 +100,8 @@ class KVStoreLocal:
             first_tensor = next(iter(kv_caches.values()))
             self.kvcache_shape = list(first_tensor.shape)
 
-            self.block_shape = list(first_tensor.shape)
-            self.block_shape[block_dim] = 1
-            self.block_shape = tuple(
-                self.block_shape[i]
-                for i in range(len(self.block_shape))
-                if i != block_dim
-            )
+            # One block is one page: the trailing dims of a cache tensor.
+            self.block_shape = tuple(first_tensor.shape[1:])
         else:
             self.kvcache_shape = None
             self.block_shape = None
@@ -132,20 +123,18 @@ class KVStoreLocal:
             cache_size_gb=pool_size_gb,
             rank=rank,
             kv_caches=kv_caches,
-            block_dim=block_dim,
         )
         start_profiling()
 
         logger.info(
             "KVStore initialized successfully: "
             "model_name=%s, rank=%d, has_only_mode=%s, "
-            "num_layers=%d, block_dim=%s, block_shape=%s, "
+            "num_layers=%d, block_shape=%s, "
             "pool_size_gb=%.2f, persist_dir=%s",
             model_name,
             self.rank,
             self.has_only_mode,
             len(self.layer_names),
-            self.block_dim,
             self.block_shape,
             pool_size_gb,
             final_persist_dir,

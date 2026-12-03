@@ -742,7 +742,6 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         first_kv_cache = next(iter(kv_caches.values()))
         self.kvstore = KVStore(
             model_name=os.path.basename(self.model_config.model),
-            block_dim=0,
             kv_caches={self._layer_key[ln]: t for ln, t in kv_caches.items()},
             rank=self.global_rank,
             tp_size=self.tp_size,

@@ -33,7 +33,6 @@ class KVStoreRemote:
     def __init__(
         self,
         model_name: str,
-        block_dim: Optional[int] = None,
         kv_caches: Optional[Dict[str, torch.Tensor]] = None,
         layer_names: Optional[List[str]] = None,
         rank: int = 0,
@@ -43,15 +42,12 @@ class KVStoreRemote:
     ):
         if kv_caches is None and layer_names is None:
             raise ValueError("At least one of kv_caches or layer_names must be provided")
-        if kv_caches is not None and block_dim is None:
-            raise ValueError("block_dim is required when kv_caches is provided")
 
         ip = daemon_ip or parse_nic_ips(envs.IAXL_RDMA_DAEMON_NIC_IPS, "IAXL_RDMA_DAEMON_NIC_IPS")[0]
         port = daemon_port or envs.IAXL_RDMA_DAEMON_PORT
         client_ips = parse_nic_ips(envs.IAXL_RDMA_CLIENT_NIC_IPS, "IAXL_RDMA_CLIENT_NIC_IPS")
 
         self.kv_caches = kv_caches
-        self.block_dim = block_dim
         self.rank = rank
         self.tp_size = tp_size
         self.has_only_mode = kv_caches is None
@@ -94,16 +90,16 @@ class KVStoreRemote:
                     "dtype": str(t.dtype).split(".")[-1], "dev_id": t.get_device(),
                     # Packed block-outermost layouts space blocks farther apart than one page;
                     # without this the daemon would address them as if they were contiguous.
-                    "chunk_stride": t.stride(block_dim) * t.element_size()}
+                    "chunk_stride": t.stride(0) * t.element_size()}
                 for n, t in kv_caches.items()
             }
             self.rpc.call(rpc.REGISTER_KV_CACHES, rpc.pack_json({
-                "layers": layers, "block_dim": block_dim, "model_name": model_name,
+                "layers": layers, "model_name": model_name,
                 "rank": rank, "tp_size": tp_size}))
             self.layer_names = list(kv_caches.keys())
             first = next(iter(kv_caches.values()))
             self.kvcache_shape = list(first.shape)
-            self.block_shape = tuple(s for i, s in enumerate(first.shape) if i != block_dim)
+            self.block_shape = tuple(first.shape[1:])
             self._sync = (torch.xpu.synchronize if first.is_xpu
                           else lambda: torch.cuda.current_stream().synchronize())
         else:
