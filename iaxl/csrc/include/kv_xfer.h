@@ -26,8 +26,7 @@ stream_t extract_stream(pybind11::object stream);
 event_t wait_stream_from_py(pybind11::object stream);
 
 context_t context_create(char *gpu_base_ptr, int device_index, int64_t chunk_stride,
-                         int64_t outer_dims, int64_t inner_size, int64_t outer_block_size,
-                         stream_t work_stream);
+                         int64_t page_bytes, stream_t work_stream);
 void context_destroy(context_t ctx);
 
 unsigned long long context_stream_id(context_t ctx);
@@ -52,9 +51,8 @@ void *dsa_gpu_bar_base(char *gpu_base);
 
 // Submits the copies asynchronously and updates `ticket` so dsa_wait_ticket() can later
 // wait for exactly the batches issued through this context.
-bool dsa_copy_chunks_batch(char *gpu_bar_base, int64_t chunk_stride, int64_t outer_dims,
-                           int64_t inner_size, int64_t outer_block_size, bool is_h2d,
-                           const std::vector<int64_t> &chunk_indices,
+bool dsa_copy_chunks_batch(char *gpu_bar_base, int64_t chunk_stride, int64_t page_bytes,
+                           bool is_h2d, const std::vector<int64_t> &chunk_indices,
                            const std::vector<char *> &cpu_ptrs, uint64_t &ticket);
 // Blocks until every batch up to and including `ticket` has completed.
 void dsa_wait_ticket(uint64_t ticket);

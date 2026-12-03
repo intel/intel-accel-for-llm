@@ -134,9 +134,7 @@ struct XferContext {
     unsigned long long stream_id;
     char *gpu_base_ptr;
     int64_t chunk_stride;
-    int64_t outer_dims;
-    int64_t inner_size;
-    int64_t outer_block_size;
+    int64_t page_bytes;
 #if defined(DSA_SUPPORT)
     // BAR address of gpu_base_ptr, mapped once when the KV pool was registered.
     char *gpu_bar_base = nullptr;
@@ -170,8 +168,7 @@ stream_t extract_stream(pybind11::object stream) { return gpu_extract_stream(str
 event_t wait_stream_from_py(pybind11::object stream) { return gpu_wait_stream_from_py(stream); }
 
 context_t context_create(char *gpu_base_ptr, int device_index, int64_t chunk_stride,
-                         int64_t outer_dims, int64_t inner_size, int64_t outer_block_size,
-                         stream_t work_stream) {
+                         int64_t page_bytes, stream_t work_stream) {
     XferContext *x = new XferContext();
     x->device_index = device_index;
     x->cur_stream = gpu_get_current_stream(device_index);
@@ -179,9 +176,7 @@ context_t context_create(char *gpu_base_ptr, int device_index, int64_t chunk_str
     x->stream_id = gpu_get_stream_id(x->work_stream);
     x->gpu_base_ptr = gpu_base_ptr;
     x->chunk_stride = chunk_stride;
-    x->outer_dims = outer_dims;
-    x->inner_size = inner_size;
-    x->outer_block_size = outer_block_size;
+    x->page_bytes = page_bytes;
 #if defined(DSA_SUPPORT)
     x->gpu_bar_base = static_cast<char *>(dsa_gpu_bar_base(gpu_base_ptr));
 #endif
@@ -233,16 +228,10 @@ void copy_chunk(context_t ctx, char *cpu_base, int64_t chunk_index, bool h2d) {
     gpu_set_device(x->device_index);
     char *gpu_base = x->gpu_base_ptr + chunk_index * x->chunk_stride;
     GpuStream_t stream = x->work_stream;
-    for (int64_t outer = 0; outer < x->outer_dims; outer++) {
-        char *gpu_ptr = gpu_base + outer * x->outer_block_size;
-        char *cpu_ptr = cpu_base + outer * x->inner_size;
-        if (h2d) {
-            CUDA_CHECK(
-                cudaMemcpyAsync(gpu_ptr, cpu_ptr, x->inner_size, cudaMemcpyHostToDevice, stream));
-        } else {
-            CUDA_CHECK(
-                cudaMemcpyAsync(cpu_ptr, gpu_ptr, x->inner_size, cudaMemcpyDeviceToHost, stream));
-        }
+    if (h2d) {
+        CUDA_CHECK(cudaMemcpyAsync(gpu_base, cpu_base, x->page_bytes, cudaMemcpyHostToDevice, stream));
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(cpu_base, gpu_base, x->page_bytes, cudaMemcpyDeviceToHost, stream));
     }
 }
 
@@ -253,20 +242,17 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
 
     char *gpu_base_ptr = x->gpu_base_ptr;
     int64_t chunk_stride = x->chunk_stride;
-    int64_t outer_dims = x->outer_dims;
-    int64_t inner_size = x->inner_size;
-    int64_t outer_block_size = x->outer_block_size;
+    int64_t page_bytes = x->page_bytes;
 
     static std::once_flag layout_noted;
     std::call_once(layout_noted, [&] {
-        fprintf(stderr,
-                "[kv_xfer] copy_chunks_batch: contiguous block size = %.2f KB, blocks = %zu\n",
-                inner_size / 1024.0, chunk_indices.size());
+        fprintf(stderr, "[kv_xfer] copy_chunks_batch: page size = %.2f KB, chunks = %zu\n",
+                page_bytes / 1024.0, chunk_indices.size());
     });
 #if defined(DSA_SUPPORT)
 
-    if (dsa_copy_chunks_batch(x->gpu_bar_base, chunk_stride, outer_dims, inner_size,
-                              outer_block_size, h2d, chunk_indices, cpu_ptrs, x->dsa_ticket)) {
+    if (dsa_copy_chunks_batch(x->gpu_bar_base, chunk_stride, page_bytes, h2d, chunk_indices,
+                              cpu_ptrs, x->dsa_ticket)) {
         static std::once_flag dsa_noted;
         std::call_once(dsa_noted, [] {
             fprintf(stderr, "[kv_xfer] copy_chunks_batch: using Intel DSA backend\n");
@@ -310,12 +296,12 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
             ops[i].src.op.ptr.layerHeight = 0;
 
             ops[i].dst.op.ptr.ptr = gpu_base;
-            ops[i].dst.op.ptr.rowLength = outer_block_size;
+            ops[i].dst.op.ptr.rowLength = 0;
             ops[i].dst.op.ptr.layerHeight = 0;
         } else {
 
             ops[i].src.op.ptr.ptr = gpu_base;
-            ops[i].src.op.ptr.rowLength = outer_block_size;
+            ops[i].src.op.ptr.rowLength = 0;
             ops[i].src.op.ptr.layerHeight = 0;
 
             ops[i].dst.op.ptr.ptr = cpu_base;
@@ -323,7 +309,7 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
             ops[i].dst.op.ptr.layerHeight = 0;
         }
 
-        ops[i].extent = make_cudaExtent(inner_size, outer_dims, 1);
+        ops[i].extent = make_cudaExtent(page_bytes, 1, 1);
 
         ops[i].srcAccessOrder = cudaMemcpySrcAccessOrderStream;
         ops[i].flags = 0;
@@ -348,12 +334,10 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
 
         if (h2d) {
 
-            CUDA_CHECK(cudaMemcpy2DAsync(gpu_base, outer_block_size, cpu_base, inner_size,
-                                         inner_size, outer_dims, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(gpu_base, cpu_base, page_bytes, cudaMemcpyHostToDevice, stream));
         } else {
 
-            CUDA_CHECK(cudaMemcpy2DAsync(cpu_base, inner_size, gpu_base, outer_block_size,
-                                         inner_size, outer_dims, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(cpu_base, gpu_base, page_bytes, cudaMemcpyDeviceToHost, stream));
         }
     }
 
@@ -363,17 +347,10 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
         char *gpu_base = gpu_base_ptr + chunk_indices[i] * chunk_stride;
         char *cpu_base = cpu_ptrs[i];
 
-        for (int64_t outer = 0; outer < outer_dims; outer++) {
-            char *gpu_ptr = gpu_base + outer * outer_block_size;
-            char *cpu_ptr = cpu_base + outer * inner_size;
-
-            if (h2d) {
-                CUDA_CHECK(
-                    cudaMemcpyAsync(gpu_ptr, cpu_ptr, inner_size, cudaMemcpyHostToDevice, stream));
-            } else {
-                CUDA_CHECK(
-                    cudaMemcpyAsync(cpu_ptr, gpu_ptr, inner_size, cudaMemcpyDeviceToHost, stream));
-            }
+        if (h2d) {
+            CUDA_CHECK(cudaMemcpyAsync(gpu_base, cpu_base, page_bytes, cudaMemcpyHostToDevice, stream));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(cpu_base, gpu_base, page_bytes, cudaMemcpyDeviceToHost, stream));
         }
     }
 #endif

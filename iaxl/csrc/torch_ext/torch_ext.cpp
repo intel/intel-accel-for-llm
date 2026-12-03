@@ -34,15 +34,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_readonly("chunk_dim", &kv_pool::KVPool::chunk_dim)
         .def_readonly("elem_size", &kv_pool::KVPool::elem_size)
         .def_readonly("num_blocks", &kv_pool::KVPool::num_blocks)
-        .def_readonly("block_bytes", &kv_pool::KVPool::block_bytes)
+        .def_readonly("page_bytes", &kv_pool::KVPool::page_bytes)
         .def_readonly("total_bytes", &kv_pool::KVPool::total_bytes)
         .def_property_readonly("dtype",
                                [](const kv_pool::KVPool &p) { return static_cast<at::ScalarType>(p.dtype); })
         .def("block_ptr",
-             [](const kv_pool::KVPool &p, int64_t idx, int64_t o) {
-                 return reinterpret_cast<uintptr_t>(p.block_ptr(idx, o));
+             [](const kv_pool::KVPool &p, int64_t idx) {
+                 return reinterpret_cast<uintptr_t>(p.block_ptr(idx));
              },
-             py::arg("idx"), py::arg("o") = 0)
+             py::arg("idx"))
         .def("block_index",
              [](const kv_pool::KVPool &p, uintptr_t ptr) {
                  return p.block_index(reinterpret_cast<const void *>(ptr));

@@ -114,9 +114,7 @@ struct XferContext {
     unsigned long long stream_id;
     char *gpu_base_ptr;
     int64_t chunk_stride;
-    int64_t outer_dims;
-    int64_t inner_size;
-    int64_t outer_block_size;
+    int64_t page_bytes;
 };
 
 static inline XferContext *as_ctx(context_t c) { return static_cast<XferContext *>(c); }
@@ -138,7 +136,7 @@ stream_t extract_stream(pybind11::object stream) { return gpu_extract_stream(str
 event_t wait_stream_from_py(pybind11::object stream) { return gpu_wait_stream_from_py(stream); }
 
 context_t context_create(char *gpu_base_ptr, int device_index, int64_t chunk_stride,
-                         int64_t outer_dims, int64_t inner_size, int64_t outer_block_size,
+                         int64_t page_bytes,
                          stream_t work_stream) {
     XferContext *x = new XferContext();
     x->device_index = device_index;
@@ -147,9 +145,7 @@ context_t context_create(char *gpu_base_ptr, int device_index, int64_t chunk_str
     x->stream_id = gpu_get_stream_id(x->work_stream);
     x->gpu_base_ptr = gpu_base_ptr;
     x->chunk_stride = chunk_stride;
-    x->outer_dims = outer_dims;
-    x->inner_size = inner_size;
-    x->outer_block_size = outer_block_size;
+    x->page_bytes = page_bytes;
     return x;
 }
 
@@ -194,13 +190,13 @@ void copy_chunk(context_t ctx, char *cpu_base, int64_t chunk_index, bool h2d) {
     gpu_set_device(x->device_index);
     char *gpu_base = x->gpu_base_ptr + chunk_index * x->chunk_stride;
     GpuStream_t stream = x->work_stream;
-    for (int64_t outer = 0; outer < x->outer_dims; outer++) {
-        char *gpu_ptr = gpu_base + outer * x->outer_block_size;
-        char *cpu_ptr = cpu_base + outer * x->inner_size;
+    {
+        char *gpu_ptr = gpu_base;
+        char *cpu_ptr = cpu_base;
         if (h2d) {
-            stream->memcpy(gpu_ptr, cpu_ptr, x->inner_size);
+            stream->memcpy(gpu_ptr, cpu_ptr, x->page_bytes);
         } else {
-            stream->memcpy(cpu_ptr, gpu_ptr, x->inner_size);
+            stream->memcpy(cpu_ptr, gpu_ptr, x->page_bytes);
         }
     }
 }
@@ -214,15 +210,10 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
         char *gpu_base = x->gpu_base_ptr + chunk_indices[i] * x->chunk_stride;
         char *cpu_base = cpu_ptrs[i];
 
-        for (int64_t outer = 0; outer < x->outer_dims; outer++) {
-            char *gpu_ptr = gpu_base + outer * x->outer_block_size;
-            char *cpu_ptr = cpu_base + outer * x->inner_size;
-
-            if (h2d) {
-                stream->memcpy(gpu_ptr, cpu_ptr, x->inner_size);
-            } else {
-                stream->memcpy(cpu_ptr, gpu_ptr, x->inner_size);
-            }
+        if (h2d) {
+            stream->memcpy(gpu_base, cpu_base, x->page_bytes);
+        } else {
+            stream->memcpy(cpu_base, gpu_base, x->page_bytes);
         }
     }
 }

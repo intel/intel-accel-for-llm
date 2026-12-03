@@ -271,9 +271,9 @@ void kv_zip_compress_batch(const kv_pool::KVPool &pool, const std::vector<int64_
                            std::vector<char *> &out_bufs, std::vector<size_t> &out_sizes,
                            std::vector<size_t> &orig_sizes, bool compress) {
     IAXL_CHECK(pool.device == kv_pool::PoolDevice::CPU, "kv_zip: pool must be in CPU memory");
-    IAXL_CHECK(pool.block_bytes <= INT_MAX, "kv_zip: block byte size exceeds zip integer length range");
+    IAXL_CHECK(pool.page_bytes <= INT_MAX, "kv_zip: block byte size exceeds zip integer length range");
     const size_t n = block_indices.size();
-    std::fill_n(orig_sizes.begin(), n, static_cast<size_t>(pool.block_bytes));
+    std::fill_n(orig_sizes.begin(), n, static_cast<size_t>(pool.page_bytes));
     if (n > 0) {
         static std::once_flag logged;
         std::call_once(logged, [&] {
@@ -417,7 +417,7 @@ void kv_zip_decompress_batch(const std::vector<const char *> &data_ptrs,
         const BlockHeader &h = block_header(data_ptrs[i]);
         IAXL_CHECK(h.magic == kBlockMagic && h.version == kBlockVersion,
                    "kv_zip: unknown block format, e.g. a KV cache persisted by an older iaxl");
-        IAXL_CHECK(h.orig_size == static_cast<uint32_t>(pool.block_bytes),
+        IAXL_CHECK(h.orig_size == static_cast<uint32_t>(pool.page_bytes),
                    "kv_zip: block size does not match pool block byte size");
         IAXL_CHECK(h.segment_size > 0 && h.segments == segment_count(h.orig_size, h.segment_size),
                    "kv_zip: invalid segment table");
@@ -505,7 +505,7 @@ static kv_pool::KVPool address_pool(size_t nbytes, at::ScalarType dtype) {
     pool.elem_size = static_cast<int64_t>(c10::elementSize(dtype));
     pool.dtype = static_cast<int32_t>(dtype);
     pool.chunk_stride = 1;
-    pool.block_bytes = static_cast<int64_t>(nbytes);
+    pool.page_bytes = static_cast<int64_t>(nbytes);
     return pool;
 }
 
