@@ -693,19 +693,30 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             else:
                 self._hook_coverage[ln] = [ln]
 
-        # Layers whose attention runs the per-layer transfer hook; anything
-        # else is left to wait_for_save().
+        # Layers a per-layer hook moves. A cache a hook covers counts even when it
+        # has no hook of its own: the attention hook saves the indexer's cache
+        # together with its own KV, so leaving it out here would move it twice.
+        covered_by_hook = {
+            name
+            for ln in kv_caches
+            if ln not in hookless_layers
+            for name in self._hook_coverage.get(ln, ())
+        }
         self._layer_group = {
             ln: group_id
             for group_id, group in self.groups.items()
             for ln in group.layer_names
-            if ln in kv_caches and ln not in hookless_layers
+            if ln in kv_caches and (ln not in hookless_layers or ln in covered_by_hook)
         }
 
-        # Layers the per-layer hook never covers: wait_for_save submits these.
+        # Layers no hook covers: wait_for_save submits these.
         self._hookless_group_layers: dict[int, list[str]] = {}
         for group_id, group in self.groups.items():
-            names = [ln for ln in group.layer_names if ln in hookless_layers]
+            names = [
+                ln
+                for ln in group.layer_names
+                if ln in kv_caches and ln not in self._layer_group
+            ]
             if names:
                 self._hookless_group_layers[group_id] = names
 
