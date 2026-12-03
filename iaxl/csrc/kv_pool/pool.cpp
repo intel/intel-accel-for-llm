@@ -18,18 +18,18 @@ void KVPool::check_indices(const std::vector<int64_t> &idx) const {
         IAXL_CHECK(i >= 0 && i < num_blocks, "block index out of range");
 }
 
-KVPool KVPool::staging_for(const KVPool &kv) const {
-    // One formula for both pool kinds: this pool's block_bytes is the staging granularity.
+KVPool KVPool::view_align_to(const KVPool &kv) const {
+    // One formula for both pool kinds: this pool's page_bytes is the staging granularity.
     // A fixed pool's block is already one page (slots_per_page == 1); a slot pool cuts the page
     // into cdiv(page_bytes, slot) slots. The codec picks shuffle / lossy masks by element type,
     // so the view always takes the KV layer's dtype.
-    const int64_t slots_per_page = (kv.block_bytes + block_bytes - 1) / block_bytes;
-    IAXL_CHECK(slots_per_page <= num_blocks, "KV block is larger than the whole staging pool");
+    const int64_t slots_per_page = (kv.page_bytes + page_bytes - 1) / page_bytes;
+    IAXL_CHECK(slots_per_page <= num_blocks, "KV page is larger than the whole staging pool");
     KVPool view = *this;
-    view.inner_size = view.block_bytes = kv.block_bytes;
+    view.page_bytes = kv.page_bytes;
     view.elem_size = kv.elem_size;
     view.dtype = kv.dtype;
-    // A block starting at the last valid slot still fits.
+    // A page starting at the last valid slot still fits.
     view.num_blocks = num_blocks - slots_per_page + 1;
     return view;
 }
@@ -55,20 +55,14 @@ KVPool make_kv_pool(uintptr_t base, PoolDevice device, int dev_id,
     p.elem_size = elem_size;
     p.dtype = dtype;
     p.num_blocks = shape[chunk_dim];
-    p.outer_dims = 1;
-    for (int d = 0; d < chunk_dim; d++)
-        p.outer_dims *= shape[d];
-    p.inner_size = elem_size;
+    p.page_bytes = elem_size;
     for (size_t d = chunk_dim + 1; d < shape.size(); d++)
-        p.inner_size *= shape[d];
-    p.chunk_stride = chunk_stride > 0 ? chunk_stride : p.inner_size;
-    // A view ends at its last valid segment, not at the following block. For
-    // outer-dimension layouts the segment blocks stay contiguous.
-    p.outer_block_size = p.outer_dims == 1 && p.num_blocks > 0
-                             ? (p.num_blocks - 1) * p.chunk_stride + p.inner_size
-                             : p.num_blocks * p.inner_size;
-    p.block_bytes = p.outer_dims * p.inner_size;
-    p.total_bytes = static_cast<size_t>(p.outer_dims) * p.outer_block_size;
+        p.page_bytes *= shape[d];
+    p.chunk_stride = chunk_stride > 0 ? chunk_stride : p.page_bytes;
+    // A view ends at its last page, not at the following page's start.
+    p.total_bytes = p.num_blocks > 0
+                        ? static_cast<size_t>((p.num_blocks - 1) * p.chunk_stride + p.page_bytes)
+                        : 0;
     p.storage_base = base;
     p.storage_bytes = p.total_bytes;
     return p;
@@ -223,11 +217,6 @@ const KVPool &register_kv_pool_remote(std::string name, const std::string &peer,
                                       int64_t chunk_stride) {
     KVPool p = make_kv_pool(base, PoolDevice::Remote, dev_id, shape, elem_size, dtype, chunk_dim,
                             chunk_stride);
-    // outer_block_size is derived as num_blocks * inner_size, which only describes a strided
-    // buffer when a block is one segment. A strided multi-segment block would address the wrong
-    // place, so reject it instead of transferring the wrong bytes.
-    IAXL_CHECK(p.outer_dims == 1 || p.chunk_stride == p.inner_size,
-               "a strided remote pool must have outer_dims == 1");
     p.name = std::move(name);
     p.peer = peer;
     return register_kv_pool(std::move(p));

@@ -89,9 +89,8 @@ void *dsa_gpu_bar_base(char *gpu_base) {
     return nullptr;
 }
 
-bool dsa_copy_chunks_batch(char *gpu_bar_base, int64_t chunk_stride, int64_t outer_dims,
-                           int64_t inner_size, int64_t outer_block_size, bool is_h2d,
-                           const std::vector<int64_t> &chunk_indices,
+bool dsa_copy_chunks_batch(char *gpu_bar_base, int64_t chunk_stride, int64_t page_bytes,
+                           bool is_h2d, const std::vector<int64_t> &chunk_indices,
                            const std::vector<char *> &cpu_ptrs, uint64_t &ticket) {
 
     if (gpu_bar_base == nullptr) // IAXL_DSA_GD_ENABLE=0: the KV pool has no BAR mapping
@@ -99,36 +98,29 @@ bool dsa_copy_chunks_batch(char *gpu_bar_base, int64_t chunk_stride, int64_t out
 
     std::lock_guard<std::mutex> lock(dsa_context_mutex);
 
-    if ((inner_size % 8) != 0)
+    if ((page_bytes % 8) != 0)
         return false;
 
     const size_t num_chunks = chunk_indices.size();
     if (num_chunks != cpu_ptrs.size())
         return false;
-    const size_t count = num_chunks * static_cast<size_t>(outer_dims);
+    const size_t count = num_chunks;
     if (count == 0)
         return true;
 
     std::vector<void *> dest(count), src(count);
     std::vector<size_t> nbytes(count);
 
-    size_t k = 0;
     for (size_t i = 0; i < num_chunks; ++i) {
-        const int64_t gpu_chunk_off = chunk_indices[i] * chunk_stride;
-        char *cpu_chunk = cpu_ptrs[i];
-        for (int64_t o = 0; o < outer_dims; ++o) {
-            char *gpu_bar = gpu_bar_base + gpu_chunk_off + o * outer_block_size;
-            char *cpu_ptr = cpu_chunk + o * inner_size;
-            if (is_h2d) {
-                dest[k] = gpu_bar;
-                src[k] = cpu_ptr;
-            } else {
-                dest[k] = cpu_ptr;
-                src[k] = gpu_bar;
-            }
-            nbytes[k] = static_cast<size_t>(inner_size);
-            ++k;
+        char *gpu_bar = gpu_bar_base + chunk_indices[i] * chunk_stride;
+        if (is_h2d) {
+            dest[i] = gpu_bar;
+            src[i] = cpu_ptrs[i];
+        } else {
+            dest[i] = cpu_ptrs[i];
+            src[i] = gpu_bar;
         }
+        nbytes[i] = static_cast<size_t>(page_bytes);
     }
 
     const int64_t t = dsa_memcpy_batch_async(

@@ -164,7 +164,7 @@ class KVFlow:
         logger.info("CUDA/XPU streams created (lazy init, device=%s)", self.device_type)
 
     def _register_kv_caches(self, kv_caches: Dict[str, Union[torch.Tensor, RemoteTensor]], block_dim: int):
-        """Register every layer as a KV pool keyed by layer name, plus the "scratch" staging pool.
+        """Register every layer as a KV pool keyed by layer name, plus the "staging" slot pool.
         RemoteTensor layers are registered by rpc.py (Remote pools) under the same names."""
         assert not self._in_place or block_dim == 0, "CPU KV blocks must be chunked on axis 0"
         for name, t in kv_caches.items():
@@ -194,7 +194,7 @@ class KVFlow:
 
     def _allocate(self, count: int, tensor_key: str) -> ScratchAlloc:
         # Layers may have different page sizes; the pool was registered by name (here or rpc.py).
-        page_bytes = _iqt.get_kv_pool(tensor_key).block_bytes
+        page_bytes = _iqt.get_kv_pool(tensor_key).page_bytes
         rounds, start = 0, 0.0
         while (allocation := self.chunk_pool.allocate(count, page_bytes)) is None:
             if not (self._pending_puts or self._pending_gets):

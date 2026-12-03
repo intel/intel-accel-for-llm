@@ -86,7 +86,7 @@ struct UnzipFromMemWork : std::enable_shared_from_this<UnzipFromMemWork> {
             METRICS_TIMER_START(metrics_decompress);
             const kv_pool::KVPool &cpu_pool = ctx->cpu_pool();
             kv_zip_decompress_batch(data_ptrs, cpu_pool, cpu_block_indices);
-            METRICS_ADD_DECOMPRESS(metrics_decompress, n * cpu_pool.block_bytes);
+            METRICS_ADD_DECOMPRESS(metrics_decompress, n * cpu_pool.page_bytes);
         }
 
         mem->release_deletion_guard();
