@@ -18,10 +18,20 @@ void KVPool::check_indices(const std::vector<int64_t> &idx) const {
         IAXL_CHECK(i >= 0 && i < num_blocks, "block index out of range");
 }
 
-void KVPool::check_same_block_geometry(const KVPool &other) const {
-    IAXL_CHECK(block_bytes == other.block_bytes && elem_size == other.elem_size &&
-                   dtype == other.dtype,
-               "pools have different block geometry");
+KVPool KVPool::staging_for(const KVPool &kv) const {
+    // One formula for both pool kinds: this pool's block_bytes is the staging granularity.
+    // A fixed pool's block is already one page (slots_per_page == 1); a slot pool cuts the page
+    // into cdiv(page_bytes, slot) slots. The codec picks shuffle / lossy masks by element type,
+    // so the view always takes the KV layer's dtype.
+    const int64_t slots_per_page = (kv.block_bytes + block_bytes - 1) / block_bytes;
+    IAXL_CHECK(slots_per_page <= num_blocks, "KV block is larger than the whole staging pool");
+    KVPool view = *this;
+    view.inner_size = view.block_bytes = kv.block_bytes;
+    view.elem_size = kv.elem_size;
+    view.dtype = kv.dtype;
+    // A block starting at the last valid slot still fits.
+    view.num_blocks = num_blocks - slots_per_page + 1;
+    return view;
 }
 
 std::vector<char *> KVPool::block_ptrs(const std::vector<int64_t> &idx) const {
@@ -33,7 +43,7 @@ std::vector<char *> KVPool::block_ptrs(const std::vector<int64_t> &idx) const {
 
 KVPool make_kv_pool(uintptr_t base, PoolDevice device, int dev_id,
                     const std::vector<int64_t> &shape, int64_t elem_size, int32_t dtype,
-                    int chunk_dim) {
+                    int chunk_dim, int64_t chunk_stride) {
     IAXL_CHECK(chunk_dim >= 0 && static_cast<size_t>(chunk_dim) < shape.size(),
                "chunk_dim out of range");
     KVPool p;
@@ -51,10 +61,16 @@ KVPool make_kv_pool(uintptr_t base, PoolDevice device, int dev_id,
     p.inner_size = elem_size;
     for (size_t d = chunk_dim + 1; d < shape.size(); d++)
         p.inner_size *= shape[d];
-    p.chunk_stride = p.inner_size;
-    p.outer_block_size = p.num_blocks * p.inner_size;
+    p.chunk_stride = chunk_stride > 0 ? chunk_stride : p.inner_size;
+    // A view ends at its last valid segment, not at the following block. For
+    // outer-dimension layouts the segment blocks stay contiguous.
+    p.outer_block_size = p.outer_dims == 1 && p.num_blocks > 0
+                             ? (p.num_blocks - 1) * p.chunk_stride + p.inner_size
+                             : p.num_blocks * p.inner_size;
     p.block_bytes = p.outer_dims * p.inner_size;
     p.total_bytes = static_cast<size_t>(p.outer_dims) * p.outer_block_size;
+    p.storage_base = base;
+    p.storage_bytes = p.total_bytes;
     return p;
 }
 
@@ -76,7 +92,8 @@ Registry &registry() {
 
 bool same_geometry(const KVPool &a, const KVPool &b) {
     return a.base == b.base && a.device == b.device && a.shape == b.shape &&
-           a.chunk_dim == b.chunk_dim && a.elem_size == b.elem_size && a.dtype == b.dtype;
+           a.chunk_dim == b.chunk_dim && a.elem_size == b.elem_size && a.dtype == b.dtype &&
+           a.chunk_stride == b.chunk_stride;
 }
 
 const KVPool &register_with_tensor(KVPool pool, const torch::Tensor *t) {
@@ -91,10 +108,19 @@ const KVPool &register_with_tensor(KVPool pool, const torch::Tensor *t) {
         return it->second;
     }
     for (auto &[_, other] : r.pools)
-        if (other.base == pool.base)
-            IAXL_CHECK(other.shape == pool.shape && other.chunk_dim == pool.chunk_dim &&
-                           other.elem_size == pool.elem_size,
-                       "pools sharing one buffer must have the same geometry");
+        if (other.base == pool.base) {
+            if (pool.device == PoolDevice::GPU || pool.device == PoolDevice::Remote) {
+                // Packed block-outermost caches: views of different page sizes (MLA,
+                // indexer, mamba groups overlaying one block) can start at one base.
+                // A Remote pool is the same set of views seen from the daemon.
+                IAXL_CHECK(other.chunk_dim == pool.chunk_dim && other.elem_size == pool.elem_size,
+                           "GPU/Remote views sharing one buffer must have the same element geometry");
+            } else {
+                IAXL_CHECK(other.shape == pool.shape && other.chunk_dim == pool.chunk_dim &&
+                               other.elem_size == pool.elem_size,
+                           "pools sharing one buffer must have the same geometry");
+            }
+        }
     if (t)
         r.tensors.emplace(pool.name, *t);
     const KVPool &p = r.pools.emplace(pool.name, std::move(pool)).first->second;
@@ -156,11 +182,24 @@ void add_pool_hooks(const PoolHooks &hooks) {
 int64_t tensor_bytes(const torch::Tensor &t) { return t.numel() * t.element_size(); }
 
 KVPool kv_pool_from_tensor(const torch::Tensor &t, PoolDevice device, int chunk_dim) {
-    IAXL_CHECK(t.is_contiguous(), "a KVPool tensor must be contiguous");
+    if (chunk_dim == 0) {
+        // Packed pages are contiguous inside a page; the tensor itself supplies the page stride.
+        int64_t expected = 1;
+        for (int d = t.dim() - 1; d > chunk_dim; d--) {
+            IAXL_CHECK(t.stride(d) == expected, "KVPool tensor inner dims must be contiguous");
+            expected *= t.size(d);
+        }
+    } else {
+        IAXL_CHECK(t.is_contiguous(), "a KVPool tensor must be contiguous");
+    }
+    const int64_t chunk_stride = t.stride(chunk_dim) * t.element_size();
     KVPool p = make_kv_pool(reinterpret_cast<uintptr_t>(t.data_ptr()), device, t.device().index(),
                             t.sizes().vec(), t.element_size(),
-                            static_cast<int32_t>(t.scalar_type()), chunk_dim);
+                            static_cast<int32_t>(t.scalar_type()), chunk_dim, chunk_stride);
     p.pinned = t.is_cpu() && t.is_pinned();
+    const auto &storage = t.storage();
+    p.storage_base = reinterpret_cast<uintptr_t>(storage.data_ptr().get());
+    p.storage_bytes = storage.nbytes();
     return p;
 }
 
@@ -180,8 +219,15 @@ const KVPool &register_kv_pool_gpu(std::string name, const torch::Tensor &t, int
 
 const KVPool &register_kv_pool_remote(std::string name, const std::string &peer, uintptr_t base,
                                       const std::vector<int64_t> &shape, int64_t elem_size,
-                                      int32_t dtype, int dev_id, int chunk_dim) {
-    KVPool p = make_kv_pool(base, PoolDevice::Remote, dev_id, shape, elem_size, dtype, chunk_dim);
+                                      int32_t dtype, int dev_id, int chunk_dim,
+                                      int64_t chunk_stride) {
+    KVPool p = make_kv_pool(base, PoolDevice::Remote, dev_id, shape, elem_size, dtype, chunk_dim,
+                            chunk_stride);
+    // outer_block_size is derived as num_blocks * inner_size, which only describes a strided
+    // buffer when a block is one segment. A strided multi-segment block would address the wrong
+    // place, so reject it instead of transferring the wrong bytes.
+    IAXL_CHECK(p.outer_dims == 1 || p.chunk_stride == p.inner_size,
+               "a strided remote pool must have outer_dims == 1");
     p.name = std::move(name);
     p.peer = peer;
     return register_kv_pool(std::move(p));

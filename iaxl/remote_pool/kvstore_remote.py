@@ -69,18 +69,32 @@ class KVStoreRemote:
         if kv_caches is not None:
             # rkeys ride along with our metadata. Hybrid layers of different groups
             # share one buffer: register it once, as the daemon loads each region once.
+            # Register the whole storage, not the layer view: on a block-outermost
+            # layout a view is strided (its page is one tile of many), so NIXL would
+            # reject it as non-contiguous and numel would cover only a slice of the
+            # tile. The storage spans every tile; several views share one storage, so
+            # dedup by its data_ptr().
             registered = set()
             for t in kv_caches.values():
-                if t.data_ptr() not in registered:
-                    registered.add(t.data_ptr())
-                    self.xfer.register_memory(t)
+                storage = t.untyped_storage()
+                if storage.data_ptr() in registered:
+                    continue
+                registered.add(storage.data_ptr())
+                # A flat view over the whole storage is contiguous, so NIXL takes it
+                # as an ordinary tensor and infers the memory type itself.
+                flat = torch.tensor([], dtype=torch.uint8, device=t.device).set_(
+                    storage, 0, (storage.nbytes(),), (1,))
+                self.xfer.register_memory(flat)
         self.xfer.connect(self.peer, ip, port, timeout_s=envs.IAXL_API_TIMEOUT)
         self.rpc.handshake()
 
         if kv_caches is not None:
             layers = {
                 n: {"base": t.data_ptr(), "shape": list(t.shape),
-                    "dtype": str(t.dtype).split(".")[-1], "dev_id": t.get_device()}
+                    "dtype": str(t.dtype).split(".")[-1], "dev_id": t.get_device(),
+                    # Packed block-outermost layouts space blocks farther apart than one page;
+                    # without this the daemon would address them as if they were contiguous.
+                    "chunk_stride": t.stride(block_dim) * t.element_size()}
                 for n, t in kv_caches.items()
             }
             self.rpc.call(rpc.REGISTER_KV_CACHES, rpc.pack_json({

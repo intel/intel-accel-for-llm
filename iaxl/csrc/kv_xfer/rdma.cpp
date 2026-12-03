@@ -40,11 +40,17 @@ using kv_pool::PoolDevice;
 
 namespace {
 
-// NIXL state of one registered buffer; pools sharing a base (hybrid layers) share it.
-struct Reg {
-    nixlDlistH *dlist = nullptr; // Remote: VRAM descs; CPU: DRAM descs, built at first transfer
-    int64_t outer_dims = 0;      // sub-block geometry of a CPU dlist
+// One CPU-side descriptor list per (outer_dims, inner_size): packed layouts stage pages of
+// several sizes through one pool, and a table built for one geometry cannot address another.
+struct StagingDlist {
+    int64_t outer_dims = 0;
     int64_t inner_size = 0;
+    nixlDlistH *handle = nullptr;
+};
+
+// NIXL state of one registered local buffer; pools sharing a base (hybrid layers) share it.
+struct Reg {
+    std::vector<StagingDlist> staging;    // DRAM descs, one per page geometry
     int refs = 0;
 };
 
@@ -64,13 +70,16 @@ struct Rdma {
     std::unique_ptr<nixlAgent> agent_;
     nixl_opt_args_t opt;                     // pins every call to the UCX backend
     std::mutex mu;                           // regs bookkeeping
-    std::unordered_map<uintptr_t, Reg> regs; // by base
+    std::unordered_map<uintptr_t, Reg> regs; // local buffers, by base
+    // One VRAM table per remote pool: packed layouts give several views of one buffer
+    // different page sizes, and a table built for one geometry cannot address another.
+    std::unordered_map<std::string, nixlDlistH *> remote_dlists;
     std::vector<nixl_reg_dlist_t> mem_regs;  // registrations stay alive for the process lifetime
 };
 
 struct XferContext {
     const KVPool *remote;
-    const KVPool *local;
+    KVPool local;   // by value: the staging view belongs to the Context, which may be moved
     nixlDlistH *remote_dlist;
     nixlDlistH *local_dlist;
 };
@@ -82,34 +91,44 @@ inline std::atomic<bool> *as_ev(event_t e) { return static_cast<std::atomic<bool
 void on_register(const KVPool &p) {
     Rdma &r = Rdma::get();
     std::lock_guard<std::mutex> lock(r.mu);
-    auto [it, inserted] = r.regs.try_emplace(p.base);
-    it->second.refs++;
-    if (!inserted)
-        return;
     if (p.device == PoolDevice::Remote) {
+        // Keyed by pool name, not by base: packed layouts put several page sizes on one
+        // buffer, and each needs its own table.
         nixl_xfer_dlist_t descs(VRAM_SEG, p.outer_dims * p.num_blocks);
         for (int64_t o = 0; o < p.outer_dims; o++)
             for (int64_t b = 0; b < p.num_blocks; b++)
                 descs[o * p.num_blocks + b] = nixlBasicDesc(
                     reinterpret_cast<uintptr_t>(p.block_ptr(b, o)), p.inner_size, p.dev_id);
-        NIXL_CHECK(r.agent().prepXferDlist(p.peer, descs, it->second.dlist, &r.opt));
-    } else {
-        const bool gpu = p.device == PoolDevice::GPU;
-        nixl_reg_dlist_t mem(gpu ? VRAM_SEG : DRAM_SEG);
-        mem.addDesc(nixlBlobDesc(p.base, p.total_bytes, gpu ? p.dev_id : 0, ""));
-        NIXL_CHECK(r.agent().registerMem(mem, &r.opt));
-        r.mem_regs.push_back(std::move(mem));
+        NIXL_CHECK(r.agent().prepXferDlist(p.peer, descs, r.remote_dlists[p.name], &r.opt));
+        return;
     }
+    auto [it, inserted] = r.regs.try_emplace(p.base);
+    it->second.refs++;
+    if (!inserted)
+        return;
+    const bool gpu = p.device == PoolDevice::GPU;
+    nixl_reg_dlist_t mem(gpu ? VRAM_SEG : DRAM_SEG);
+    mem.addDesc(nixlBlobDesc(p.base, p.total_bytes, gpu ? p.dev_id : 0, ""));
+    NIXL_CHECK(r.agent().registerMem(mem, &r.opt));
+    r.mem_regs.push_back(std::move(mem));
 }
 
 void on_unregister(const KVPool &p) {
     Rdma &r = Rdma::get();
     std::lock_guard<std::mutex> lock(r.mu);
+    if (p.device == PoolDevice::Remote) {
+        auto it = r.remote_dlists.find(p.name);
+        if (it != r.remote_dlists.end()) {
+            NIXL_CHECK(r.agent().releasedDlistH(it->second));
+            r.remote_dlists.erase(it);
+        }
+        return;
+    }
     auto it = r.regs.find(p.base);
     if (it == r.regs.end() || --it->second.refs > 0)
         return;
-    if (it->second.dlist)
-        NIXL_CHECK(r.agent().releasedDlistH(it->second.dlist));
+    for (auto &sd : it->second.staging)
+        NIXL_CHECK(r.agent().releasedDlistH(sd.handle));
     r.regs.erase(it);
 }
 
@@ -119,28 +138,34 @@ Reg &reg_of(Rdma &r, const KVPool &p) {
     return it->second;
 }
 
-// The CPU pool's descriptor list splits every block into the remote's outer_dims
-// sub-blocks of inner_size bytes, so it is built once the first remote pool is known.
+// The CPU pool's descriptor list splits every block into the remote's outer_dims sub-blocks of
+// inner_size bytes. Packed layers reach one pool with several page sizes, so each geometry gets
+// its own table, built on first use and cached on the pool.
 nixlDlistH *local_dlist(Rdma &r, const KVPool &local, const KVPool &remote) {
     std::lock_guard<std::mutex> lock(r.mu);
     Reg &reg = reg_of(r, local);
-    if (reg.dlist) {
-        IAXL_CHECK(reg.outer_dims == remote.outer_dims && reg.inner_size == remote.inner_size,
-                   "scratch pool geometry differs between layers");
-        return reg.dlist;
-    }
     const int64_t od = remote.outer_dims, is = remote.inner_size;
-    nixl_xfer_dlist_t descs(DRAM_SEG, local.num_blocks * od);
-    for (int64_t b = 0; b < local.num_blocks; b++)
+    for (const auto &sd : reg.staging)
+        if (sd.outer_dims == od && sd.inner_size == is)
+            return sd.handle;
+
+    // `local` is the staging view: num_blocks already counts only the starts whose whole page
+    // fits, and block_bytes is the page length. KVPool::staging_for() owns that arithmetic.
+    IAXL_CHECK(local.block_bytes == od * is,
+               "staging view does not match the remote page geometry");
+    const int64_t num_starts = local.num_blocks;
+    nixl_xfer_dlist_t descs(DRAM_SEG, num_starts * od);
+    for (int64_t b = 0; b < num_starts; b++)
         for (int64_t o = 0; o < od; o++)
             descs[b * od + o] =
                 nixlBasicDesc(reinterpret_cast<uintptr_t>(local.block_ptr(b)) + o * is, is, 0);
-    NIXL_CHECK(r.agent().prepXferDlist(NIXL_INIT_AGENT, descs, reg.dlist, &r.opt));
-    reg.outer_dims = od;
-    reg.inner_size = is;
-    fprintf(stderr, "[kv_xfer/rdma] pool %s: %ld blocks x %ld descs of %ld B\n",
-            local.name.c_str(), local.num_blocks, od, is);
-    return reg.dlist;
+    nixlDlistH *handle = nullptr;
+    NIXL_CHECK(r.agent().prepXferDlist(NIXL_INIT_AGENT, descs, handle, &r.opt));
+    reg.staging.push_back({od, is, handle});
+    fprintf(stderr,
+            "[kv_xfer/rdma] pool %s: %ld starts x %ld sub-blocks of %ld B (geometry %zu)\n",
+            local.name.c_str(), num_starts, od, is, reg.staging.size());
+    return handle;
 }
 
 } // namespace
@@ -220,7 +245,7 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
     Rdma &r = Rdma::get();
     XferContext *x = as_ctx(ctx);
     const KVPool &remote = *x->remote;
-    const KVPool &local = *x->local;
+    const KVPool &local = x->local;
     const size_t n = chunk_indices.size();
     if (n == 0)
         return;
@@ -267,15 +292,17 @@ const Ops &rdma_ops() {
     return ops;
 }
 
-context_t rdma_context_create(const KVPool &remote, const KVPool &local) {
+context_t rdma_context_create(const KVPool &remote, const KVPool &local_view) {
     IAXL_CHECK(remote.device == PoolDevice::Remote, "rdma_context_create: pool is not remote");
     Rdma &r = Rdma::get();
-    XferContext *x = new XferContext{&remote, &local, nullptr, nullptr};
+    XferContext *x = new XferContext{&remote, local_view, nullptr, nullptr};
     {
         std::lock_guard<std::mutex> lock(r.mu);
-        x->remote_dlist = reg_of(r, remote).dlist;
+        auto it = r.remote_dlists.find(remote.name);
+        IAXL_CHECK(it != r.remote_dlists.end(), "remote pool was registered before rdma_init");
+        x->remote_dlist = it->second;
     }
-    x->local_dlist = local_dlist(r, local, remote);
+    x->local_dlist = local_dlist(r, x->local, remote);
     return x;
 }
 
