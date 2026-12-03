@@ -29,7 +29,7 @@ using at::Tensor;
 namespace kv_pool {
 
 // ---------------------------------------------------------------------------
-// KVPool: a registered memory region cut into num_blocks pages along chunk_dim.
+// KVPool: a registered memory region cut into num_blocks pages along dim 0.
 // Page idx starts at base + idx * chunk_stride and spans page_bytes bytes; a packed
 // layout leaves chunk_stride > page_bytes so consecutive pages are not adjacent.
 // ---------------------------------------------------------------------------
@@ -43,13 +43,12 @@ struct KVPool {
     int dev_id = -1;    // GPU device index (the client's for Remote)
     std::string peer;   // NIXL agent name (Remote only)
     std::vector<int64_t> shape;
-    int chunk_dim = 0;
     int64_t elem_size = 0;
     int32_t dtype = -1; // c10::ScalarType as an integer; this header stays torch-free
     bool pinned = false;
 
-    int64_t num_blocks = 0;       // shape[chunk_dim]
-    int64_t page_bytes = 0;       // elem_size * prod(shape[chunk_dim+1:])
+    int64_t num_blocks = 0;       // shape[0]
+    int64_t page_bytes = 0;       // elem_size * prod(shape[1:])
     int64_t chunk_stride = 0;     // bytes between neighbouring pages (>= page_bytes when packed)
     size_t total_bytes = 0;       // byte extent touched by this view
     // DSA maps the underlying storage once; views into it share that root mapping.
@@ -83,7 +82,7 @@ struct KVPool {
 
 // The only geometry computation. `chunk_stride` supplies the actual block spacing for packed views.
 KVPool make_kv_pool(uintptr_t base, PoolDevice device, int dev_id, const std::vector<int64_t> &shape,
-                    int64_t elem_size, int32_t dtype, int chunk_dim, int64_t chunk_stride = 0);
+                    int64_t elem_size, int32_t dtype, int64_t chunk_stride = 0);
 
 // Process-wide registry keyed by name. Element addresses are stable, so a Context may
 // keep a `const KVPool *`. Re-registering a name requires the same base and geometry and
@@ -103,13 +102,12 @@ void add_pool_hooks(const PoolHooks &hooks);
 
 // ---- torch side (pool.cpp) ----
 // cpu/gpu: validates device and geometry, records pinned, keeps `t` alive until unregistered.
-// Packed views are supported on chunk_dim 0; the tensor supplies its own chunk stride.
-const KVPool &register_kv_pool_cpu(std::string name, const torch::Tensor &t, int chunk_dim = 0);
-const KVPool &register_kv_pool_gpu(std::string name, const torch::Tensor &t, int chunk_dim);
+// The tensor supplies its own page stride; its dim 0 is the block index.
+const KVPool &register_kv_pool_cpu(std::string name, const torch::Tensor &t);
+const KVPool &register_kv_pool_gpu(std::string name, const torch::Tensor &t);
 const KVPool &register_kv_pool_remote(std::string name, const std::string &peer, uintptr_t base,
                                       const std::vector<int64_t> &shape, int64_t elem_size,
-                                      int32_t dtype, int dev_id, int chunk_dim,
-                                      int64_t chunk_stride = 0);
+                                      int32_t dtype, int dev_id, int64_t chunk_stride = 0);
 
 // Block idx as a view of `t` (the tensor the pool was registered with).
 torch::Tensor block_tensor(const torch::Tensor &t, const KVPool &pool, int64_t idx);
@@ -120,7 +118,7 @@ torch::Tensor block_tensor(const KVPool &pool, int64_t idx);
 int64_t block_index_of(const KVPool &pool, const torch::Tensor &block);
 std::vector<int64_t> block_indices_of(const KVPool &pool, const std::vector<torch::Tensor> &blocks);
 int64_t tensor_bytes(const torch::Tensor &t);
-KVPool kv_pool_from_tensor(const torch::Tensor &t, PoolDevice device, int chunk_dim);
+KVPool kv_pool_from_tensor(const torch::Tensor &t, PoolDevice device);
 
 inline constexpr char LABEL_SEP = ':';
 
