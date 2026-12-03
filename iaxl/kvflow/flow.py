@@ -61,7 +61,6 @@ class KVFlow:
         cache_size_gb: float = 8.0,
         rank: int = 0,
         kv_caches: Optional[Dict[str, Union[torch.Tensor, RemoteTensor]]] = None,
-        block_dim: Optional[int] = None,
     ):
 
         self.enable_compression = envs.IAXL_KV_COMPRESSION
@@ -127,8 +126,7 @@ class KVFlow:
         )
 
         if kv_caches:
-            assert block_dim is not None, "block_dim is required with kv_caches"
-            self._register_kv_caches(kv_caches, block_dim)
+            self._register_kv_caches(kv_caches)
 
         logger.info(
             "Initialized: persist_dir=%s, cache_size_gb=%.2f, compression=%s",
@@ -163,17 +161,16 @@ class KVFlow:
         self._streams_initialized = True
         logger.info("CUDA/XPU streams created (lazy init, device=%s)", self.device_type)
 
-    def _register_kv_caches(self, kv_caches: Dict[str, Union[torch.Tensor, RemoteTensor]], block_dim: int):
+    def _register_kv_caches(self, kv_caches: Dict[str, Union[torch.Tensor, RemoteTensor]]):
         """Register every layer as a KV pool keyed by layer name, plus the "staging" slot pool.
         RemoteTensor layers are registered by rpc.py (Remote pools) under the same names."""
-        assert not self._in_place or block_dim == 0, "CPU KV blocks must be chunked on axis 0"
         for name, t in kv_caches.items():
             if isinstance(t, RemoteTensor):
                 continue
             if t.is_cpu:
-                _iqt.register_kv_pool_cpu(name, t, block_dim)
+                _iqt.register_kv_pool_cpu(name, t)
             else:
-                _iqt.register_kv_pool_gpu(name, t, block_dim)
+                _iqt.register_kv_pool_gpu(name, t)
             self._registered.append(name)
         if not self._in_place:
             # One slot pool for every layer, on the daemon as well as on an accelerator: packed
