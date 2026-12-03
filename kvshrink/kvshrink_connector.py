@@ -683,13 +683,20 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 for ordinal, ln in enumerate(sorted(names)):
                     self._layer_key[ln] = f"{index}.{ordinal}"
 
-        # A layer that runs real work covers every cache of its transformer
-        # layer; a cache module covers only itself.
+        # A layer that runs real work covers the caches of its transformer layer,
+        # except those that carry a hook of their own: each cache must be moved by
+        # exactly one bracket, and taking a cached layer's own hook away would move
+        # its load after the code that reads it (the indexer runs before the
+        # attention op in the same layer). A passive cache covers only itself.
         self._hook_coverage: dict[str, list[str]] = {}
         for ln in kv_caches:
             module = layers.get(ln)
             if module is not None and not _is_cache_module(module):
-                self._hook_coverage[ln] = list(index_layers[extract_layer_index(ln)])
+                self._hook_coverage[ln] = [
+                    other
+                    for other in index_layers[extract_layer_index(ln)]
+                    if other == ln or other in hookless_layers
+                ]
             else:
                 self._hook_coverage[ln] = [ln]
 
