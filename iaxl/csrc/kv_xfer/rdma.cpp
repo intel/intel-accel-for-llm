@@ -48,10 +48,9 @@ struct StagingDlist {
     nixlDlistH *handle = nullptr;
 };
 
-// NIXL state of one registered buffer; pools sharing a base (hybrid layers) share it.
+// NIXL state of one registered local buffer; pools sharing a base (hybrid layers) share it.
 struct Reg {
-    nixlDlistH *dlist = nullptr;          // Remote: VRAM descs, one per buffer
-    std::vector<StagingDlist> staging;    // CPU: DRAM descs, one per page geometry
+    std::vector<StagingDlist> staging;    // DRAM descs, one per page geometry
     int refs = 0;
 };
 
@@ -71,7 +70,10 @@ struct Rdma {
     std::unique_ptr<nixlAgent> agent_;
     nixl_opt_args_t opt;                     // pins every call to the UCX backend
     std::mutex mu;                           // regs bookkeeping
-    std::unordered_map<uintptr_t, Reg> regs; // by base
+    std::unordered_map<uintptr_t, Reg> regs; // local buffers, by base
+    // One VRAM table per remote pool: packed layouts give several views of one buffer
+    // different page sizes, and a table built for one geometry cannot address another.
+    std::unordered_map<std::string, nixlDlistH *> remote_dlists;
     std::vector<nixl_reg_dlist_t> mem_regs;  // registrations stay alive for the process lifetime
 };
 
@@ -89,34 +91,42 @@ inline std::atomic<bool> *as_ev(event_t e) { return static_cast<std::atomic<bool
 void on_register(const KVPool &p) {
     Rdma &r = Rdma::get();
     std::lock_guard<std::mutex> lock(r.mu);
-    auto [it, inserted] = r.regs.try_emplace(p.base);
-    it->second.refs++;
-    if (!inserted)
-        return;
     if (p.device == PoolDevice::Remote) {
+        // Keyed by pool name, not by base: packed layouts put several page sizes on one
+        // buffer, and each needs its own table.
         nixl_xfer_dlist_t descs(VRAM_SEG, p.outer_dims * p.num_blocks);
         for (int64_t o = 0; o < p.outer_dims; o++)
             for (int64_t b = 0; b < p.num_blocks; b++)
                 descs[o * p.num_blocks + b] = nixlBasicDesc(
                     reinterpret_cast<uintptr_t>(p.block_ptr(b, o)), p.inner_size, p.dev_id);
-        NIXL_CHECK(r.agent().prepXferDlist(p.peer, descs, it->second.dlist, &r.opt));
-    } else {
-        const bool gpu = p.device == PoolDevice::GPU;
-        nixl_reg_dlist_t mem(gpu ? VRAM_SEG : DRAM_SEG);
-        mem.addDesc(nixlBlobDesc(p.base, p.total_bytes, gpu ? p.dev_id : 0, ""));
-        NIXL_CHECK(r.agent().registerMem(mem, &r.opt));
-        r.mem_regs.push_back(std::move(mem));
+        NIXL_CHECK(r.agent().prepXferDlist(p.peer, descs, r.remote_dlists[p.name], &r.opt));
+        return;
     }
+    auto [it, inserted] = r.regs.try_emplace(p.base);
+    it->second.refs++;
+    if (!inserted)
+        return;
+    const bool gpu = p.device == PoolDevice::GPU;
+    nixl_reg_dlist_t mem(gpu ? VRAM_SEG : DRAM_SEG);
+    mem.addDesc(nixlBlobDesc(p.base, p.total_bytes, gpu ? p.dev_id : 0, ""));
+    NIXL_CHECK(r.agent().registerMem(mem, &r.opt));
+    r.mem_regs.push_back(std::move(mem));
 }
 
 void on_unregister(const KVPool &p) {
     Rdma &r = Rdma::get();
     std::lock_guard<std::mutex> lock(r.mu);
+    if (p.device == PoolDevice::Remote) {
+        auto it = r.remote_dlists.find(p.name);
+        if (it != r.remote_dlists.end()) {
+            NIXL_CHECK(r.agent().releasedDlistH(it->second));
+            r.remote_dlists.erase(it);
+        }
+        return;
+    }
     auto it = r.regs.find(p.base);
     if (it == r.regs.end() || --it->second.refs > 0)
         return;
-    if (it->second.dlist)
-        NIXL_CHECK(r.agent().releasedDlistH(it->second.dlist));
     for (auto &sd : it->second.staging)
         NIXL_CHECK(r.agent().releasedDlistH(sd.handle));
     r.regs.erase(it);
@@ -288,7 +298,9 @@ context_t rdma_context_create(const KVPool &remote, const KVPool &local_view) {
     XferContext *x = new XferContext{&remote, local_view, nullptr, nullptr};
     {
         std::lock_guard<std::mutex> lock(r.mu);
-        x->remote_dlist = reg_of(r, remote).dlist;
+        auto it = r.remote_dlists.find(remote.name);
+        IAXL_CHECK(it != r.remote_dlists.end(), "remote pool was registered before rdma_init");
+        x->remote_dlist = it->second;
     }
     x->local_dlist = local_dlist(r, x->local, remote);
     return x;
