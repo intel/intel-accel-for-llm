@@ -104,11 +104,12 @@ const KVPool &register_with_tensor(KVPool pool, const torch::Tensor *t) {
     for (auto &[_, other] : r.pools)
         if (other.base == pool.base) {
             if (pool.device == PoolDevice::GPU || pool.device == PoolDevice::Remote) {
-                // Packed block-outermost caches: views of different page sizes (MLA,
-                // indexer, mamba groups overlaying one block) can start at one base.
-                // A Remote pool is the same set of views seen from the daemon.
-                IAXL_CHECK(other.chunk_dim == pool.chunk_dim && other.elem_size == pool.elem_size,
-                           "GPU/Remote views sharing one buffer must have the same element geometry");
+                // Packed block-outermost caches: views of different page sizes and element
+                // types (MLA, indexer, mamba groups overlaying one block) can start at one
+                // base, because a view only reinterprets bytes of the shared buffer. What
+                // must agree is how the block index is read, i.e. chunk_dim.
+                IAXL_CHECK(other.chunk_dim == pool.chunk_dim,
+                           "GPU/Remote views sharing one buffer must share chunk_dim");
             } else {
                 IAXL_CHECK(other.shape == pool.shape && other.chunk_dim == pool.chunk_dim &&
                                other.elem_size == pool.elem_size,

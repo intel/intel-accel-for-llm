@@ -23,7 +23,6 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
     KVCacheConfig,
     MambaSpec,
     UniformTypeKVCacheSpecs,
@@ -621,30 +620,21 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                     layer_name, group.kv_cache_spec
                 )
 
-        attn_dtype = next(
-            (
-                spec.dtype
-                for spec in spec_by_layer.values()
-                if isinstance(spec, AttentionSpec)
-            ),
-            None,
-        )
-        assert attn_dtype is not None
-
         views: dict[str, torch.Tensor] = {}
         for layer_name, cache in kv_caches.items():
             ref = group_kernel_blocks(cache, num_blocks)
-            # vLLM hands mamba layers int8 views of the shared buffer (their
-            # MambaSpec carries per-state dtypes, so the view is not cast), so
-            # offset and stride are in int8 units: rescale them by bytes.
-            itemsize = attn_dtype.itemsize
+            # Each layer keeps its own element type: mamba layers are int8 views of the
+            # same buffer the attention layers see as bf16, and reinterpreting their
+            # bytes as bf16 would halve the element count. The pool records elem_size
+            # per layer, so the codec still picks the right shuffle and lossy mask.
+            itemsize = ref.element_size()
             offset = ref.storage_offset() * ref.element_size()
             stride = ref.stride(0) * ref.element_size()
             page = spec_by_layer[layer_name].page_size_bytes
             assert offset % itemsize == 0 and stride % itemsize == 0
             assert page % itemsize == 0 and page <= stride
             views[layer_name] = torch.tensor(
-                [], dtype=attn_dtype, device=ref.device
+                [], dtype=ref.dtype, device=ref.device
             ).set_(
                 ref.untyped_storage(),
                 offset // itemsize,
