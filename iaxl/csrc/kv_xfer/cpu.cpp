@@ -13,9 +13,7 @@ namespace kv_xfer {
 struct XferContext {
     char *tensor_base;
     int64_t chunk_stride;
-    int64_t outer_dims;
-    int64_t inner_size;
-    int64_t outer_block_size;
+    int64_t page_bytes;
 };
 
 event_t event_acquire() { return nullptr; }
@@ -40,13 +38,12 @@ event_t wait_stream_from_py(pybind11::object stream) {
     return nullptr;
 }
 
-context_t context_create(char *tensor_base, int, int64_t chunk_stride,
-                         int64_t outer_dims, int64_t inner_size, int64_t outer_block_size,
+context_t context_create(char *tensor_base, int, int64_t chunk_stride, int64_t page_bytes,
                          stream_t work_stream) {
     if (work_stream) {
         throw std::invalid_argument("CPU transfers do not accept accelerator streams");
     }
-    return new XferContext{tensor_base, chunk_stride, outer_dims, inner_size, outer_block_size};
+    return new XferContext{tensor_base, chunk_stride, page_bytes};
 }
 
 void context_destroy(context_t ctx) { delete static_cast<XferContext *>(ctx); }
@@ -71,14 +68,10 @@ void copy_chunk(context_t ctx, char *cpu_base, int64_t chunk_index, bool h2d) {
     // The chunk is already in place when the codec was given a view of the tensor.
     if (tensor_base == cpu_base)
         return;
-    for (int64_t outer = 0; outer < context->outer_dims; outer++) {
-        char *tensor_ptr = tensor_base + outer * context->outer_block_size;
-        char *scratch_ptr = cpu_base + outer * context->inner_size;
-        if (h2d) {
-            std::memcpy(tensor_ptr, scratch_ptr, context->inner_size);
-        } else {
-            std::memcpy(scratch_ptr, tensor_ptr, context->inner_size);
-        }
+    if (h2d) {
+        std::memcpy(tensor_base, cpu_base, context->page_bytes);
+    } else {
+        std::memcpy(cpu_base, tensor_base, context->page_bytes);
     }
 }
 

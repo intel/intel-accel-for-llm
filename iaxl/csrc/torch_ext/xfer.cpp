@@ -22,7 +22,7 @@ void Context::xfer_chunks_batch(const std::vector<int64_t> &chunk_indices,
     queue_->submit([=, this, chunk_indices = chunk_indices, cpu_block_indices = cpu_block_indices]() {
         PROFILE_SCOPE_FMT("xfer_chunks_batch(%s,stream=%llu,n=%zu,i0=%ld)", name_.c_str(),
                           stream_id_, chunk_indices.size(), chunk_indices[0]);
-        xfer_metrics_begin(chunk_indices.size() * pool_->block_bytes);
+        xfer_metrics_begin(chunk_indices.size() * pool_->page_bytes);
         ops->copy_chunks_batch(x, chunk_indices, cpu_pool_.block_ptrs(cpu_block_indices), h2d);
     });
 }
