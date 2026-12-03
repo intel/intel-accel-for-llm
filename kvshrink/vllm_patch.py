@@ -166,57 +166,18 @@ def _patch_qsa_per_layer() -> None:
 
 
 def _patch_indexer_per_layer() -> None:
-    """Hook the DSA sparse indexer so its compressed K cache moves per layer.
+    """Declare the DSA sparse indexer's compressed K cache a passive cache.
 
-    The indexer cache is its own prefix-cacheable layer (``tokens_per_state``
-    is the pool ratio, not 1), and its kernels read and write it inside
-    ``Indexer.forward``, which runs before MLA attention in the same layer. So a
-    wait at the top and a save at the bottom cover it exactly like an attention
-    layer's own KV.
+    Its own forward is empty, and the MLA layer that owns it already lists it in
+    its hook coverage, so the attention hook loads and saves it alongside its own
+    KV. Giving it a hook of its own moved the same blocks twice.
     """
     try:
-        from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-        from vllm.distributed.kv_transfer import (
-            get_kv_transfer_group,
-            has_kv_transfer_group,
-        )
         from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
     except Exception:
         return
 
-    for module_name in (
-        "vllm.models.glm5next.common.attention",
-        "vllm.model_executor.models.deepseek_v2",
-    ):
-        module = sys.modules.get(module_name)
-        cls = getattr(module, "Indexer", None) if module is not None else None
-        if cls is None:
-            continue
-        if getattr(cls.forward, "_iaxl_per_layer", False):
-            continue
-        original = cls.forward
-
-        @eager_break_during_capture  # outermost: wait/save run in the eager segment
-        def forward(self, *args, original=original, **kwargs):
-            cache = getattr(self, "k_cache", None)
-            if (
-                cache is None
-                or not has_kv_transfer_group()
-                or not get_kv_transfer_group().has_connector_metadata()
-            ):
-                return original(self, *args, **kwargs)
-            connector = get_kv_transfer_group()
-            connector.wait_for_layer_load(cache.prefix)
-            result = original(self, *args, **kwargs)
-            connector.save_kv_layer(cache.prefix, None, None)
-            return result
-
-        forward._iaxl_per_layer = True
-        cls.forward = forward
-        # The registered layer is the cache, not the indexer that owns it.
-        declare_hooked_class(DeepseekV32IndexerCache)
-        declare_cache_class(DeepseekV32IndexerCache)
-        logger.info("Indexer per-layer KV transfer patch installed on %s", module_name)
+    declare_cache_class(DeepseekV32IndexerCache)
 
 
 def install_per_layer_patches() -> None:
