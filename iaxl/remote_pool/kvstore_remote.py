@@ -72,8 +72,8 @@ class KVStoreRemote:
             # Register the whole storage, not the layer view: on a block-outermost
             # layout a view is strided (its page is one tile of many), so NIXL would
             # reject it as non-contiguous and numel would cover only a slice of the
-            # tile. The storage spans every tile, and untyped_storage() shares one
-            # Python object per buffer, so its data_ptr() is a stable dedup key.
+            # tile. The storage spans every tile; several views share one storage, so
+            # dedup by its data_ptr().
             registered = set()
             for t in kv_caches.values():
                 storage = t.untyped_storage()
