@@ -29,16 +29,15 @@ using at::Tensor;
 namespace kv_pool {
 
 // ---------------------------------------------------------------------------
-// KVPool: a registered memory region cut into num_blocks blocks along chunk_dim.
-// Block idx consists of outer_dims segments; segment o starts at
-// base + o * outer_block_size + idx * chunk_stride and spans inner_size bytes.
-// A CPU pool (chunk_dim == 0) has outer_dims == 1, so a block is block_bytes contiguous bytes.
+// KVPool: a registered memory region cut into num_blocks pages along chunk_dim.
+// Page idx starts at base + idx * chunk_stride and spans page_bytes bytes; a packed
+// layout leaves chunk_stride > page_bytes so consecutive pages are not adjacent.
 // ---------------------------------------------------------------------------
 
 enum class PoolDevice : uint8_t { CPU, GPU, Remote };
 
 struct KVPool {
-    std::string name;   // registry key: KV cache layer -> tensor_key, ScratchPool -> "scratch"
+    std::string name;   // registry key: KV cache layer -> tensor_key, ScratchPool -> "staging"
     uintptr_t base = 0;
     PoolDevice device = PoolDevice::CPU;
     int dev_id = -1;    // GPU device index (the client's for Remote)
@@ -50,37 +49,33 @@ struct KVPool {
     bool pinned = false;
 
     int64_t num_blocks = 0;       // shape[chunk_dim]
-    int64_t outer_dims = 0;       // prod(shape[:chunk_dim])
-    int64_t inner_size = 0;       // elem_size * prod(shape[chunk_dim+1:])
-    int64_t chunk_stride = 0;     // bytes between neighbouring blocks (>= inner_size for packed pages)
-    int64_t outer_block_size = 0; // byte extent of one outer-dimension region
-    int64_t block_bytes = 0;      // outer_dims * inner_size
+    int64_t page_bytes = 0;       // elem_size * prod(shape[chunk_dim+1:])
+    int64_t chunk_stride = 0;     // bytes between neighbouring pages (>= page_bytes when packed)
     size_t total_bytes = 0;       // byte extent touched by this view
     // DSA maps the underlying storage once; views into it share that root mapping.
     uintptr_t storage_base = 0;
     size_t storage_bytes = 0;
 
     // Hot path, no bounds checks.
-    char *block_ptr(int64_t idx, int64_t o = 0) const {
-        return reinterpret_cast<char *>(base + o * outer_block_size + idx * chunk_stride);
+    char *block_ptr(int64_t idx) const {
+        return reinterpret_cast<char *>(base + idx * chunk_stride);
     }
     int64_t block_index(const void *ptr) const {
-        return static_cast<int64_t>(((reinterpret_cast<uintptr_t>(ptr) - base) % outer_block_size) /
-                                    chunk_stride);
+        return static_cast<int64_t>((reinterpret_cast<uintptr_t>(ptr) - base) / chunk_stride);
     }
     bool contains(const void *ptr) const {
         auto p = reinterpret_cast<uintptr_t>(ptr);
         return p >= base && p < base + total_bytes;
     }
-    bool is_contiguous_blocks() const { return outer_dims == 1 && chunk_stride == inner_size; }
+    bool is_contiguous_blocks() const { return chunk_stride == page_bytes; }
 
     // Entry-point checks (caller thread), done once per call.
     void check_indices(const std::vector<int64_t> &idx) const;
 
-    // This CPU pool as staging for blocks of `kv`: a view whose block is kv.block_bytes long and
-    // starts at any slot of this pool without running past the last one. A fixed pool whose block
+    // This pool as the staging view for pages of `kv`: a view whose page is kv.page_bytes long
+    // and starts at any slot of this pool without running past the last one. A pool whose block
     // already equals the page returns an equivalent view.
-    KVPool staging_for(const KVPool &kv) const;
+    KVPool view_align_to(const KVPool &kv) const;
 
     // ptrs[i] = block_ptr(idx[i]); only at the Ops::copy_chunks_batch boundary.
     std::vector<char *> block_ptrs(const std::vector<int64_t> &idx) const;
@@ -288,7 +283,7 @@ struct ScratchAlloc {
 
 class ScratchPool {
   public:
-    static constexpr const char *NAME = "scratch";
+    static constexpr const char *NAME = "staging";
 
     ScratchPool(size_t bytes, bool pin_memory);
     ~ScratchPool();

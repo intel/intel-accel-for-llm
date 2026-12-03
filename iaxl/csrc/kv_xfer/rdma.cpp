@@ -40,11 +40,10 @@ using kv_pool::PoolDevice;
 
 namespace {
 
-// One CPU-side descriptor list per (outer_dims, inner_size): packed layouts stage pages of
-// several sizes through one pool, and a table built for one geometry cannot address another.
+// One CPU-side descriptor list per page size: packed layouts stage pages of several sizes
+// through one pool, and a table built for one page size cannot address another.
 struct StagingDlist {
-    int64_t outer_dims = 0;
-    int64_t inner_size = 0;
+    int64_t page_bytes = 0;
     nixlDlistH *handle = nullptr;
 };
 
@@ -94,11 +93,10 @@ void on_register(const KVPool &p) {
     if (p.device == PoolDevice::Remote) {
         // Keyed by pool name, not by base: packed layouts put several page sizes on one
         // buffer, and each needs its own table.
-        nixl_xfer_dlist_t descs(VRAM_SEG, p.outer_dims * p.num_blocks);
-        for (int64_t o = 0; o < p.outer_dims; o++)
-            for (int64_t b = 0; b < p.num_blocks; b++)
-                descs[o * p.num_blocks + b] = nixlBasicDesc(
-                    reinterpret_cast<uintptr_t>(p.block_ptr(b, o)), p.inner_size, p.dev_id);
+        nixl_xfer_dlist_t descs(VRAM_SEG, p.num_blocks);
+        for (int64_t b = 0; b < p.num_blocks; b++)
+            descs[b] = nixlBasicDesc(reinterpret_cast<uintptr_t>(p.block_ptr(b)), p.page_bytes,
+                                     p.dev_id);
         NIXL_CHECK(r.agent().prepXferDlist(p.peer, descs, r.remote_dlists[p.name], &r.opt));
         return;
     }
@@ -138,33 +136,29 @@ Reg &reg_of(Rdma &r, const KVPool &p) {
     return it->second;
 }
 
-// The CPU pool's descriptor list splits every block into the remote's outer_dims sub-blocks of
-// inner_size bytes. Packed layers reach one pool with several page sizes, so each geometry gets
-// its own table, built on first use and cached on the pool.
+// The CPU pool's descriptor list has one descriptor per page, sized by the remote's page.
+// Packed layers reach one pool with several page sizes, so each page size gets its own table,
+// built on first use and cached on the pool.
 nixlDlistH *local_dlist(Rdma &r, const KVPool &local, const KVPool &remote) {
     std::lock_guard<std::mutex> lock(r.mu);
     Reg &reg = reg_of(r, local);
-    const int64_t od = remote.outer_dims, is = remote.inner_size;
+    const int64_t page = remote.page_bytes;
     for (const auto &sd : reg.staging)
-        if (sd.outer_dims == od && sd.inner_size == is)
+        if (sd.page_bytes == page)
             return sd.handle;
 
     // `local` is the staging view: num_blocks already counts only the starts whose whole page
-    // fits, and block_bytes is the page length. KVPool::staging_for() owns that arithmetic.
-    IAXL_CHECK(local.block_bytes == od * is,
-               "staging view does not match the remote page geometry");
+    // fits, and page_bytes is the page length. KVPool::view_align_to() owns that arithmetic.
+    IAXL_CHECK(local.page_bytes == page, "staging view does not match the remote page size");
     const int64_t num_starts = local.num_blocks;
-    nixl_xfer_dlist_t descs(DRAM_SEG, num_starts * od);
+    nixl_xfer_dlist_t descs(DRAM_SEG, num_starts);
     for (int64_t b = 0; b < num_starts; b++)
-        for (int64_t o = 0; o < od; o++)
-            descs[b * od + o] =
-                nixlBasicDesc(reinterpret_cast<uintptr_t>(local.block_ptr(b)) + o * is, is, 0);
+        descs[b] = nixlBasicDesc(reinterpret_cast<uintptr_t>(local.block_ptr(b)), page, 0);
     nixlDlistH *handle = nullptr;
     NIXL_CHECK(r.agent().prepXferDlist(NIXL_INIT_AGENT, descs, handle, &r.opt));
-    reg.staging.push_back({od, is, handle});
-    fprintf(stderr,
-            "[kv_xfer/rdma] pool %s: %ld starts x %ld sub-blocks of %ld B (geometry %zu)\n",
-            local.name.c_str(), num_starts, od, is, reg.staging.size());
+    reg.staging.push_back({page, handle});
+    fprintf(stderr, "[kv_xfer/rdma] pool %s: %ld pages of %ld B (page size %zu)\n",
+            local.name.c_str(), num_starts, page, reg.staging.size());
     return handle;
 }
 
@@ -250,20 +244,16 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
     if (n == 0)
         return;
 
-    const int64_t od = remote.outer_dims;
-    std::vector<int> local_idx(n * od), remote_idx(n * od);
-    for (size_t i = 0, k = 0; i < n; i++) {
-        const int64_t lb = local.block_index(cpu_ptrs[i]);
-        for (int64_t o = 0; o < od; o++, k++) {
-            local_idx[k] = static_cast<int>(lb * od + o);
-            remote_idx[k] = static_cast<int>(o * remote.num_blocks + chunk_indices[i]);
-        }
+    std::vector<int> local_idx(n), remote_idx(n);
+    for (size_t i = 0; i < n; i++) {
+        local_idx[i] = static_cast<int>(local.block_index(cpu_ptrs[i]));
+        remote_idx[i] = static_cast<int>(chunk_indices[i]);
     }
 
     static std::once_flag noted;
     std::call_once(noted, [&] {
-        fprintf(stderr, "[kv_xfer] copy_chunks_batch: using RDMA backend (%ld B x %ld per block)\n",
-                remote.inner_size, od);
+        fprintf(stderr, "[kv_xfer] copy_chunks_batch: using RDMA backend (%ld B per page)\n",
+                remote.page_bytes);
     });
 
     nixlAgent &a = r.agent();
