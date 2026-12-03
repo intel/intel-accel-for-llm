@@ -46,7 +46,8 @@ else:
 DEFAULT_KV_DATA_DIR = "/_data/kvstore_benchmark"
 DEFAULT_MODEL_SEQ_LEN = 16384
 SEED = 42
-BLOCK_DIM = 1
+BLOCK_DIM = 1       # block index inside the user-visible shape
+POOL_BLOCK_DIM = 0  # block index once the tensor is laid out blocks-first
 FP8_MAX = 448.0
 INT4_QMAX = 7.0
 INT4_GROUP_SIZE = 128
@@ -436,6 +437,14 @@ def cache_status_rest(metrics_url: str) -> dict:
     return _rest_get_json(status_url)
 
 
+def _blocks_first(t: torch.Tensor) -> torch.Tensor:
+    """[kv, blocks, ...] -> [blocks, kv, ...].
+
+    A pool block is one contiguous run of bytes, so the block index has to be the
+    outermost dimension after the kv dimension is folded into the page."""
+    return t.permute(1, 0, *range(2, t.ndim)).contiguous()
+
+
 def build_kv_caches(
     args: argparse.Namespace, layer_names: List[str]
 ) -> Dict[str, torch.Tensor]:
@@ -444,7 +453,7 @@ def build_kv_caches(
         print(f"\nBuilding KV cache from {args.model}...")
         layers = load_or_generate_model_kv_cache(args, shape, args.dtype)
         return {
-            name: layers[i % len(layers)].to("cuda")
+            name: _blocks_first(layers[i % len(layers)].to("cuda"))
             for i, name in enumerate(layer_names)
         }
     if args.data_source == "file":
@@ -455,6 +464,7 @@ def build_kv_caches(
     else:
         print("\nGenerating mock KV cache data...")
         base = generate_mock_kv_cache(shape, args.dtype)
+    base = _blocks_first(base)
     return {name: base.clone() for name in layer_names}
 
 
@@ -504,13 +514,13 @@ class Benchmark:
             device="cuda",
         )
         self.expected = {
-            name: tensor.index_select(BLOCK_DIM, self.index).clone()
+            name: tensor.index_select(POOL_BLOCK_DIM, self.index).clone()
             for name, tensor in self.kv_caches.items()
         }
         self.kvstore = KVStore(
             model_name="kvstore_benchmark",
             kv_caches=self.kv_caches,
-            block_dim=BLOCK_DIM,
+            block_dim=POOL_BLOCK_DIM,
             rank=self.rank,
             tp_size=self.tp_size,
         )
@@ -571,7 +581,7 @@ class Benchmark:
 
     def verify(self) -> bool:
         return all(
-            torch.equal(tensor.index_select(BLOCK_DIM, self.index), self.expected[name])
+            torch.equal(tensor.index_select(POOL_BLOCK_DIM, self.index), self.expected[name])
             for name, tensor in self.kv_caches.items()
         )
 
