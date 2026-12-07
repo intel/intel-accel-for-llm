@@ -99,6 +99,12 @@ __attribute__((constructor(101))) void envs_init(void) {
     envs.IAXL_QAT_ZIP_QUEUE_DEPTH = env_int("IAXL_QAT_ZIP_QUEUE_DEPTH", 4);
     envs.IAXL_IAA_ZIP_INSTANCES_PER_DEVICE = env_int("IAXL_IAA_ZIP_INSTANCES_PER_DEVICE", 4);
     envs.IAXL_IAA_ZIP_QUEUE_DEPTH = env_int("IAXL_IAA_ZIP_QUEUE_DEPTH", 4);
+    envs.IAXL_IAA_ZIP_RATIO = atof(env_str("IAXL_IAA_ZIP_RATIO", "0"));
+    if (!(envs.IAXL_IAA_ZIP_RATIO >= 0 && envs.IAXL_IAA_ZIP_RATIO <= 1)) {
+        fprintf(stderr, "[iaxl] ERROR: IAXL_IAA_ZIP_RATIO=%s is out of range; expected 0-1\n",
+                env_str("IAXL_IAA_ZIP_RATIO", "0"));
+        abort();
+    }
     envs.IAXL_CPU_ZIP_THREADS = env_nonnegative_int("IAXL_CPU_ZIP_THREADS", 4);
     if (!envs.IAXL_QAT_ZIP_ENABLE)
         envs.IAXL_QAT_INSTANCE_NUM = 0;
@@ -153,7 +159,7 @@ __attribute__((constructor(101))) void envs_init(void) {
 #endif
 
          printf("[iaxl] config: qat_zip=%s iaa_zip=%s cpu_zip=%s qat_instances=%d "
-             "iaa_instances=%d cpu_zip_threads=%d "
+             "iaa_instances=%d iaa_zip_ratio=%g cpu_zip_threads=%d "
              "omp_threads=%d use_omp=%s cpus=%d "
                "compression=%s zip_level=%d data_shuffle=%s exponent_only=%s lossy_trunc=%d "
                "dsa_gd=%s "
@@ -161,7 +167,7 @@ __attribute__((constructor(101))) void envs_init(void) {
                envs.IAXL_QAT_ZIP_ENABLE ? "ON" : "OFF",
                envs.IAXL_IAA_ZIP_ENABLE ? "ON" : "OFF",
                envs.IAXL_CPU_ZIP_ENABLE ? "ON" : "OFF", envs.IAXL_QAT_INSTANCE_NUM,
-               envs.IAXL_IAA_INSTANCE_NUM,
+               envs.IAXL_IAA_INSTANCE_NUM, envs.IAXL_IAA_ZIP_RATIO,
                envs.IAXL_CPU_ZIP_THREADS,
                envs.IAXL_OMP_THREAD_NUM, envs.IAXL_USE_OMP ? "ON" : "OFF", cpus,
                envs.IAXL_KV_COMPRESSION ? "ON" : "OFF", envs.IAXL_ZIP_LEVEL,

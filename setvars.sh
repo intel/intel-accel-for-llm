@@ -143,6 +143,7 @@ case "${IAXL_IAA_ZIP_ENABLE,,}" in
     *) export IAXL_IAA_INSTANCE_NUM=0 ;;
 esac
 export IAXL_IAA_ZIP_QUEUE_DEPTH=${IAXL_IAA_ZIP_QUEUE_DEPTH:-4} # In-flight requests per instance (<= 4)
+export IAXL_IAA_ZIP_RATIO=${IAXL_IAA_ZIP_RATIO:-0}             # Fixed share (0-1) of each compression batch handed to IAA, e.g. 0.5; 0 = IAA and QAT/CPU claim tasks dynamically. Decompression is unaffected
 
 # ---- CPU / OpenMP compression workers --------------------------------------
 export IAXL_RESERVED_CPU_NUM=${IAXL_RESERVED_CPU_NUM:-4} # CPUs reserved for inference and other tasks
