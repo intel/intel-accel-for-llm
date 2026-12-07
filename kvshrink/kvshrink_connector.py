@@ -105,17 +105,16 @@ class RequestMetadata:
         )
 
 
-# Kernels decorated with @maybe_transfer_kv_layer. A forward that names one of
-# them reaches the per-layer hook, whatever class hierarchy it belongs to.
-_HOOKED_KERNELS = frozenset(
-    {"unified_attention_with_output", "unified_mla_attention_with_output"}
-)
-
-
 def _hookless_layer_names(
     vllm_config: VllmConfig, kv_caches: dict[str, torch.Tensor]
 ) -> tuple[dict[str, Any], set[str]]:
-    """Return the registered layer modules and the names without a per-layer hook."""
+    """Return the registered layer modules and the names without a per-layer hook.
+
+    A layer counts as hooked only if its class was declared so, either by a patch
+    here or by ``declare_builtin_attention_hooks`` for vLLM's own attention. There
+    is no inference from the layer's code: an unsupported layer is reported as
+    hookless instead of being guessed at.
+    """
     from vllm.config.vllm import get_layers_from_vllm_config
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 
@@ -124,10 +123,7 @@ def _hookless_layer_names(
         name
         for name in kv_caches
         if name not in layers
-        or not (
-            getattr(type(layers[name]), "_iaxl_per_layer", False)
-            or _forward_calls_hook(layers[name])
-        )
+        or not getattr(type(layers[name]), "_iaxl_per_layer", False)
     }
     return layers, hookless
 
@@ -135,16 +131,6 @@ def _hookless_layer_names(
 def _is_cache_module(module: Any) -> bool:
     """Whether this layer is a passive cache (a patch declares it)."""
     return bool(getattr(type(module), "_iaxl_cache", False))
-
-
-def _forward_calls_hook(module: Any) -> bool:
-    for klass in type(module).__mro__:
-        forward = klass.__dict__.get("forward")
-        if forward is None:
-            continue
-        code = getattr(forward, "__code__", None)
-        return bool(code and _HOOKED_KERNELS.intersection(code.co_names))
-    return False
 
 
 @dataclass

@@ -103,6 +103,23 @@ def _patch_force_external() -> None:
     )
 
 
+def declare_builtin_attention_hooks() -> None:
+    """Declare vLLM's own attention layers as already carrying a per-layer hook.
+
+    ``Attention`` and ``MLAAttention`` bracket their cache writes with
+    ``unified(_mla)_attention_with_output``, so a model that registers one of them
+    directly needs no patch from us. Declaring them keeps the connector's rule the
+    same for every layer: hooked means declared, never inferred from the code.
+    """
+    try:
+        from vllm.model_executor.layers.attention.attention import Attention
+        from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+    except Exception:  # vLLM too old for these modules
+        return
+    for cls in (Attention, MLAAttention):
+        declare_hooked_class(cls)
+
+
 def _patch_qsa_per_layer() -> None:
     """Wrap Qwen4Exp QSA attention with per-layer load/save hooks."""
     try:
@@ -276,6 +293,7 @@ def _patch_indexer_per_layer() -> None:
 
 def install_per_layer_patches() -> None:
     """Call once the model is built; the worker connector does this."""
+    declare_builtin_attention_hooks()
     _patch_qsa_per_layer()
     _patch_minimax_m3_per_layer()
     _patch_indexer_per_layer()
