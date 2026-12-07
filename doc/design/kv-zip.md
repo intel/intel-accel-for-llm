@@ -174,6 +174,7 @@ vLLM's CPU backend also recommends preloading libiomp5 and libtcmalloc through `
 | `IAXL_QAT_ZIP_ENABLE`, `IAXL_IAA_ZIP_ENABLE`, `IAXL_CPU_ZIP_ENABLE` | Enable each backend |
 | `IAXL_QAT_INSTANCE_NUM`, `IAXL_IAA_INSTANCE_NUM`, `IAXL_CPU_ZIP_THREADS` | Number of workers per backend |
 | `IAXL_QAT_ZIP_QUEUE_DEPTH`, `IAXL_IAA_ZIP_QUEUE_DEPTH` | In-flight requests per QAT / IAA worker (≤ 4) |
+| `IAXL_IAA_ZIP_RATIO` | Fixed share (0–1) of each compression batch given to IAA when another backend is also enabled, e.g. `0.5`. `0` (default) lets the backends claim tasks dynamically. Decompression is unaffected: IAA-compressed segments always go back to IAA. |
 | `IAXL_OMP_THREAD_NUM` | Thread count `T`. Defaults to the worker count; any positive value is accepted, and threads beyond the total slot count stay idle. With `IAXL_USE_OMP=1`, it is also exported as `OMP_NUM_THREADS` and `OMP_THREAD_LIMIT`. |
 | `IAXL_USE_OMP` | `1` for OpenMP, `0` for `ThreadPool`; `setvars.sh` defaults to `0` with `DEVICE=cpu` |
 | `IAXL_CPU_OMP_THREADS_BIND` | CPUs for iaxl's threads in this process |

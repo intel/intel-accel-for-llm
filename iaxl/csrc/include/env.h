@@ -62,6 +62,7 @@ struct Envs {
     const char *(*IAXL_IAA_DEVICES)(void);
     int IAXL_IAA_ZIP_INSTANCES_PER_DEVICE;
     int IAXL_IAA_ZIP_QUEUE_DEPTH;
+    double IAXL_IAA_ZIP_RATIO;
     int IAXL_CPU_ZIP_THREADS;
     int IAXL_OMP_THREAD_NUM;
     bool IAXL_USE_OMP;

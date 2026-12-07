@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // QAT, IAA and CPU workers share one task pool. Each worker claims another item when a request
-// completes, so the faster backend naturally processes more of the batch. QAT and IAA workers keep
+// completes, so the faster backend naturally processes more of the batch. IAXL_IAA_ZIP_RATIO > 0
+// instead hands IAA that fixed share of each compression batch. QAT and IAA workers keep
 // multiple asynchronous requests in flight, while CPU workers run one synchronous raw-DEFLATE
 // request each. Up to IAXL_OMP_THREAD_NUM threads (see parallel.h) drive the workers, each polling
 // its slots without blocking, so a single thread can drive them all. With more threads than
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -355,9 +357,18 @@ void kv_zip_compress_batch(const kv_pool::KVPool &pool, const std::vector<int64_
         out_sizes[i] = size;
     };
 
-    std::atomic<size_t> next{0};
+    // With a fixed IAA share, IAA claims the first `iaa_quota` segments and the others the rest.
+    const bool fixed_share = envs.IAXL_IAA_ZIP_RATIO > 0 && envs.IAXL_IAA_ZIP_ENABLE &&
+                             (envs.IAXL_QAT_ZIP_ENABLE || envs.IAXL_CPU_ZIP_ENABLE);
+    const size_t iaa_quota =
+        fixed_share ? static_cast<size_t>(std::lround(envs.IAXL_IAA_ZIP_RATIO * segs.size())) : 0;
+    std::atomic<size_t> iaa_next{0}, next{iaa_quota};
     zip_pipeline(
-        [&](ZipBackend) {
+        [&](ZipBackend backend) {
+            if (fixed_share && backend == ZipBackend::IAA) {
+                const size_t s = iaa_next.fetch_add(1, std::memory_order_relaxed);
+                return s < iaa_quota ? s : kNoTask;
+            }
             const size_t s = next.fetch_add(1, std::memory_order_relaxed);
             return s < segs.size() ? s : kNoTask;
         },
