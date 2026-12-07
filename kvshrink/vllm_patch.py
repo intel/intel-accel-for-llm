@@ -165,6 +165,61 @@ def _patch_qsa_per_layer() -> None:
     logger.info("QSA per-layer KV transfer patch installed")
 
 
+def _patch_minimax_m3_per_layer() -> None:
+    """Wrap MiniMax-M3 sparse attention so its two caches move per layer.
+
+    The layer owns the qkv projection and one fused kernel writes both the main
+    K/V cache and the indexer's key cache, then ``_run_sparse_attention`` runs the
+    indexer before the attend. One bracket around the layer's forward therefore
+    covers both caches, and every read of them happens after the wait.
+    """
+    try:
+        from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+        from vllm.distributed.kv_transfer import (
+            get_kv_transfer_group,
+            has_kv_transfer_group,
+        )
+        from vllm.model_executor.layers.attention.attention import (
+            get_attention_context,
+        )
+        from vllm.models.minimax_m3.common.indexer import MiniMaxM3IndexerCache
+    except Exception:  # vLLM too old for these helpers
+        return
+
+    module = sys.modules.get("vllm.models.minimax_m3.nvidia.model")
+    if module is None:
+        return
+    cls = getattr(module, "MiniMaxM3SparseAttention", None)
+    if cls is None:
+        return
+    original = cls.forward
+    if getattr(original, "_iaxl_per_layer", False):
+        return
+
+    @eager_break_during_capture  # outermost: wait/save run in the eager segment
+    def forward(self, positions, hidden_states):
+        if not has_kv_transfer_group():
+            return original(self, positions, hidden_states)
+        connector = get_kv_transfer_group()
+        if not connector.has_connector_metadata():
+            return original(self, positions, hidden_states)
+        layer_name = self.layer_name
+        attn_metadata, _, kv_cache, _ = get_attention_context(layer_name)
+        if attn_metadata is None:
+            return original(self, positions, hidden_states)
+        connector.wait_for_layer_load(layer_name)
+        result = original(self, positions, hidden_states)
+        connector.save_kv_layer(layer_name, kv_cache, attn_metadata)
+        return result
+
+    forward._iaxl_per_layer = True
+    cls.forward = forward
+    # The indexer cache has no hook of its own; the layer's coverage captures it.
+    declare_hooked_class(cls)
+    declare_cache_class(MiniMaxM3IndexerCache)
+    logger.info("MiniMax-M3 per-layer KV transfer patch installed")
+
+
 def _patch_indexer_per_layer() -> None:
     """Hook the DSA sparse indexer so its compressed K cache moves per layer.
 
@@ -221,12 +276,8 @@ def _patch_indexer_per_layer() -> None:
 
 def install_per_layer_patches() -> None:
     """Call once the model is built; the worker connector does this."""
-    _patch_indexer_per_layer()
-
-
-def install_per_layer_patches() -> None:
-    """Call once the model is built; the worker connector does this."""
     _patch_qsa_per_layer()
+    _patch_minimax_m3_per_layer()
     _patch_indexer_per_layer()
 
 
