@@ -177,7 +177,10 @@ class KVFlow:
             # layers stage pages of several sizes, so a fixed-geometry pool cannot serve them.
             # The RDMA path keeps one descriptor list per page geometry, which the slot pool's
             # per-layer staging view supplies.
-            pin = self.device_type is not None
+            # Pinning needs an accelerator's pinned allocator; a CPU-only build has
+            # none, and torch raises rather than falling back. device_type is the
+            # string "cpu" for that build, not None, so test it explicitly.
+            pin = self.device_type not in (None, "cpu")
             self.chunk_pool = StagingPool(int(envs.IAXL_STAGING_POOL_SIZE_GB * 1024**3), pin_memory=pin)
             logger.info("%s", self.chunk_pool.status())
 

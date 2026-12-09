@@ -180,6 +180,9 @@ KVPool kv_pool_from_tensor(const torch::Tensor &t, PoolDevice device) {
                             t.sizes().vec(), t.element_size(),
                             static_cast<int32_t>(t.scalar_type()), chunk_stride);
     p.pinned = t.is_cpu() && t.is_pinned();
+    // C++ Tensor::storage() returns c10::Storage, which is already untyped;
+    // only the Python binding produces a deprecated TypedStorage. No warning
+    // is emitted here, so keep the reference form.
     const auto &storage = t.storage();
     p.storage_base = reinterpret_cast<uintptr_t>(storage.data_ptr().get());
     p.storage_bytes = storage.nbytes();

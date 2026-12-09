@@ -18,9 +18,10 @@ namespace kv_xfer {
 
 // Data-plane entry points used by Context::create for a PoolDevice::Remote pool.
 const Ops &rdma_ops();
-// `local_view` must be the staging view (KVPool::view_align_to), not the raw CPU pool: the
-// descriptor list reads num_blocks and page_bytes off it directly. The view is copied.
-context_t rdma_context_create(const kv_pool::KVPool &remote, const kv_pool::KVPool &local_view);
+// `local` must be the staging view (KVPool::view_align_to), not the raw CPU pool: the
+// descriptor list reads num_blocks and page_bytes off it directly, and re-deriving those
+// from a raw pool is how the od factor was once dropped. The view is copied.
+context_t rdma_context_create(const kv_pool::KVPool &remote, const kv_pool::KVPool &local);
 
 // Creates the agent and installs the kv_pool hooks: CPU/GPU pools are registered with
 // NIXL, Remote pools get a VRAM descriptor list on the peer.
