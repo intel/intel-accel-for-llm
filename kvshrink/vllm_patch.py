@@ -2,6 +2,7 @@
 """vLLM general plugin (entry point group ``vllm.general_plugins``)."""
 
 import dataclasses
+import inspect
 import os
 import sys
 
@@ -74,6 +75,11 @@ def _force_external() -> bool:
     return os.getenv("KVSHRINK_FORCE_EXTERNAL", "0") == "1"
 
 
+def _takes_max_cache_hit_length(func) -> bool:
+    """Whether a vLLM prefix-lookup method accepts the 0.33 `max_cache_hit_length` argument."""
+    return "max_cache_hit_length" in inspect.signature(func).parameters
+
+
 def _patch_force_external() -> None:
     """Zero the local prefix lookup so the connector supplies the whole prefix.
 
@@ -84,16 +90,24 @@ def _patch_force_external() -> None:
 
     orig_connector = KVCacheManager.get_computed_blocks_for_connector
     orig = KVCacheManager.get_computed_blocks
+    # vLLM 0.32 and older take only the request; 0.33 added max_cache_hit_length.
+    # Forward the extra argument only where the original accepts it.
+    connector_takes_length = _takes_max_cache_hit_length(orig_connector)
+    plain_takes_length = _takes_max_cache_hit_length(orig)
 
     def get_computed_blocks_for_connector(self, request, max_cache_hit_length=None):
         if _force_external():
             return self.empty_kv_cache_blocks, 0, 0, False
-        return orig_connector(self, request, max_cache_hit_length)
+        if connector_takes_length:
+            return orig_connector(self, request, max_cache_hit_length)
+        return orig_connector(self, request)
 
     def get_computed_blocks(self, request, max_cache_hit_length=None):
         if _force_external():
             return self.empty_kv_cache_blocks, 0, 0
-        return orig(self, request, max_cache_hit_length)
+        if plain_takes_length:
+            return orig(self, request, max_cache_hit_length)
+        return orig(self, request)
 
     KVCacheManager.get_computed_blocks_for_connector = get_computed_blocks_for_connector
     KVCacheManager.get_computed_blocks = get_computed_blocks
