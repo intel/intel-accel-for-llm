@@ -98,7 +98,7 @@ class Envs:
         )
         if self.IAXL_DDR_POOL_EVICT_LEASE_S <= 0 or self.IAXL_DDR_POOL_EVICT_INTERVAL_S <= 0:
             raise ValueError("IAXL_DDR_POOL_EVICT_LEASE_S/INTERVAL_S must be > 0")
-        self.IAXL_SCRATCH_POOL_SIZE_GB = _int("IAXL_SCRATCH_POOL_SIZE_GB", 8)
+        self.IAXL_STAGING_POOL_SIZE_GB = _int("IAXL_STAGING_POOL_SIZE_GB", 8)
 
         self.IAXL_PREALLOC_LIMIT = _int("IAXL_PREALLOC_LIMIT", 0)
 

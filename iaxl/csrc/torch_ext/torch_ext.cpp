@@ -50,22 +50,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     m.def("register_kv_pool_cpu", &kv_pool::register_kv_pool_cpu, py::arg("name"), py::arg("tensor"),
           py::return_value_policy::reference);
-    m.attr("SCRATCH_SLOT_BYTES") = kv_pool::SCRATCH_SLOT_BYTES;
-    py::class_<kv_pool::ScratchAlloc>(m, "ScratchAlloc", "Scratch slots of one allocation")
-        .def_readonly("indices", &kv_pool::ScratchAlloc::indices)
-        .def_readonly("slots_per_page", &kv_pool::ScratchAlloc::slots_per_page);
-    py::class_<kv_pool::ScratchPool> scratch(m, "ScratchPool",
+    m.attr("STAGING_SLOT_BYTES") = kv_pool::STAGING_SLOT_BYTES;
+    py::class_<kv_pool::StagingAlloc>(m, "StagingAlloc", "Staging slots of one allocation")
+        .def_readonly("indices", &kv_pool::StagingAlloc::indices)
+        .def_readonly("slots_per_page", &kv_pool::StagingAlloc::slots_per_page);
+    py::class_<kv_pool::StagingPool> staging(m, "StagingPool",
                                              "Pinned staging slots shared by every page size");
-    scratch.attr("NAME") = kv_pool::ScratchPool::NAME;
-    scratch.def(py::init<size_t, bool>(), py::arg("bytes"), py::arg("pin_memory") = true)
-        .def("allocate", &kv_pool::ScratchPool::allocate, py::arg("pages"), py::arg("page_bytes"))
-        .def("release", &kv_pool::ScratchPool::release, py::arg("allocation"))
-        .def("close", &kv_pool::ScratchPool::close)
-        .def_property_readonly("num_slots", &kv_pool::ScratchPool::num_slots)
-        .def_property_readonly("slot_bytes", &kv_pool::ScratchPool::slot_bytes)
-        .def("available_count", &kv_pool::ScratchPool::available)
-        .def("total_bytes", &kv_pool::ScratchPool::total_bytes)
-        .def("status", &kv_pool::ScratchPool::status);
+    staging.attr("NAME") = kv_pool::StagingPool::NAME;
+    staging.def(py::init<size_t, bool>(), py::arg("bytes"), py::arg("pin_memory") = true)
+        .def("allocate", &kv_pool::StagingPool::allocate, py::arg("pages"), py::arg("page_bytes"))
+        .def("release", &kv_pool::StagingPool::release, py::arg("allocation"))
+        .def("close", &kv_pool::StagingPool::close)
+        .def_property_readonly("num_slots", &kv_pool::StagingPool::num_slots)
+        .def_property_readonly("slot_bytes", &kv_pool::StagingPool::slot_bytes)
+        .def("available_count", &kv_pool::StagingPool::available)
+        .def("total_bytes", &kv_pool::StagingPool::total_bytes)
+        .def("status", &kv_pool::StagingPool::status);
     m.def("register_kv_pool_gpu", &kv_pool::register_kv_pool_gpu, py::arg("name"),
           py::arg("tensor"), py::return_value_policy::reference);
     m.def(
@@ -179,7 +179,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         },
         "Compress each tensor (contiguous CPU, all of one dtype and byte size) into a uint8\n"
         "tensor holding its block. Tensors split into segments (IAXL_ZIP_SEGMENT_SIZE_KB) are\n"
-        "used as scratch and hold garbage afterwards.",
+        "used as staging and hold garbage afterwards.",
         py::arg("tensors"), py::call_guard<py::gil_scoped_release>());
     m.def(
         "decompress_tensors",

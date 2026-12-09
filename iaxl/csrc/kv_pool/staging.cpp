@@ -13,24 +13,24 @@
 
 namespace kv_pool {
 
-ScratchPool::ScratchPool(size_t bytes, bool pin_memory) {
+StagingPool::StagingPool(size_t bytes, bool pin_memory) {
     slot_bytes_ = static_cast<int64_t>(
-                          env_int("IAXL_SCRATCH_SLOT_SIZE_KB", SCRATCH_SLOT_BYTES / 1024)) *
+                          env_int("IAXL_STAGING_SLOT_SIZE_KB", STAGING_SLOT_BYTES / 1024)) *
                       1024;
     const int64_t num_slots = static_cast<int64_t>(bytes / slot_bytes_);
-    IAXL_CHECK(num_slots > 0, "ScratchPool: size is below one slot");
+    IAXL_CHECK(num_slots > 0, "StagingPool: size is below one slot");
     auto t = torch::empty({num_slots, slot_bytes_},
                           torch::TensorOptions().dtype(torch::kUInt8).pinned_memory(pin_memory));
-    IAXL_CHECK(!pin_memory || t.is_pinned(), "ScratchPool: pin_memory=true did not take effect");
+    IAXL_CHECK(!pin_memory || t.is_pinned(), "StagingPool: pin_memory=true did not take effect");
     // The registry keeps the tensor alive until close().
     register_kv_pool_cpu(NAME, t);
     num_slots_ = num_slots;
     free_.emplace(0, num_slots);
 }
 
-ScratchPool::~ScratchPool() { close(); }
+StagingPool::~StagingPool() { close(); }
 
-void ScratchPool::close() {
+void StagingPool::close() {
     if (num_slots_ == 0)
         return;
     unregister_kv_pool(NAME);
@@ -38,8 +38,8 @@ void ScratchPool::close() {
     free_.clear();
 }
 
-std::optional<ScratchAlloc> ScratchPool::allocate(int64_t pages, int64_t page_bytes) {
-    IAXL_CHECK(pages >= 0 && page_bytes > 0, "ScratchPool::allocate: bad request");
+std::optional<StagingAlloc> StagingPool::allocate(int64_t pages, int64_t page_bytes) {
+    IAXL_CHECK(pages >= 0 && page_bytes > 0, "StagingPool::allocate: bad request");
     const int64_t slots_per_page = (page_bytes + slot_bytes_ - 1) / slot_bytes_;
 
     // All or nothing: count fitting pages, lowest address first, and stop once enough.
@@ -50,7 +50,7 @@ std::optional<ScratchAlloc> ScratchPool::allocate(int64_t pages, int64_t page_by
         return std::nullopt;
 
     // Cut the pages from the same ranges in place; ranges past the last one used stay untouched.
-    ScratchAlloc allocation{{}, slots_per_page};
+    StagingAlloc allocation{{}, slots_per_page};
     allocation.indices.reserve(pages);
     for (auto it = free_.begin(); static_cast<int64_t>(allocation.indices.size()) < pages;) {
         const auto [start, length] = *it;
@@ -71,7 +71,7 @@ std::optional<ScratchAlloc> ScratchPool::allocate(int64_t pages, int64_t page_by
     return allocation;
 }
 
-void ScratchPool::release(const ScratchAlloc &allocation) {
+void StagingPool::release(const StagingAlloc &allocation) {
     for (int64_t start : allocation.indices) {
         int64_t end = start + allocation.slots_per_page;
         auto next = free_.lower_bound(start);
@@ -92,12 +92,12 @@ void ScratchPool::release(const ScratchAlloc &allocation) {
     release_count_++;
 }
 
-std::string ScratchPool::status() const {
+std::string StagingPool::status() const {
     int64_t largest = 0;
     for (const auto &[_, length] : free_)
         largest = std::max(largest, length);
     std::ostringstream s;
-    s << "ScratchPool: " << num_slots_ << " slots x " << slot_bytes_ << " B, " << available()
+    s << "StagingPool: " << num_slots_ << " slots x " << slot_bytes_ << " B, " << available()
       << " available in " << free_.size() << " ranges (largest " << largest
       << "), alloc/release=" << allocate_count_ << "/" << release_count_ << ", "
       << total_bytes() / (1 << 20) << " MB";

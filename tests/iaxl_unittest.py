@@ -25,7 +25,7 @@ class TestKvZip(unittest.TestCase):
     def test_roundtrip(self):
         # Inputs: contiguous CPU tensors of one dtype and size.
         tensors = [torch.randn(2, 16, 128, dtype=torch.bfloat16) for _ in range(8)]
-        # Segmented compression (IAXL_ZIP_SEGMENT_SIZE_KB) uses the inputs as scratch, so keep
+        # Segmented compression (IAXL_ZIP_SEGMENT_SIZE_KB) uses the inputs as staging, so keep
         # copies to compare against.
         expected = [t.clone() for t in tensors]
 
