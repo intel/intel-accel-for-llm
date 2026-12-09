@@ -105,9 +105,9 @@ export IAXL_CACHE_DIR=${IAXL_CACHE_DIR:-_data/kvcache}                   # Base 
 export IAXL_CACHE_STREAM_SYNC_ON_GET=${IAXL_CACHE_STREAM_SYNC_ON_GET:-0} # CPU-sync the GPU stream on get() (0/1)
 export IAXL_CACHE_CACHEGROUP_SIZE=${IAXL_CACHE_CACHEGROUP_SIZE:-100}     # Reserved entries per cache group
 export IAXL_CACHE_CACHEGROUP_NUM=${IAXL_CACHE_CACHEGROUP_NUM:-100000}    # Reserved number of cache groups
-export IAXL_PREALLOC_LIMIT=${IAXL_PREALLOC_LIMIT:-0}                     # Cap pinned scratch-pool pre-allocation (0 = unlimited)
-export IAXL_SCRATCH_POOL_SIZE_GB=${IAXL_SCRATCH_POOL_SIZE_GB:-8}         # Pinned scratch pool (GPU<->CPU staging) size in GB
-export IAXL_SCRATCH_SLOT_SIZE_KB=${IAXL_SCRATCH_SLOT_SIZE_KB:-16}         # Scratch allocation granularity in KiB (e.g. 8, 16, 32)
+export IAXL_PREALLOC_LIMIT=${IAXL_PREALLOC_LIMIT:-0}                     # Cap pinned staging-pool pre-allocation (0 = unlimited)
+export IAXL_STAGING_POOL_SIZE_GB=${IAXL_STAGING_POOL_SIZE_GB:-8}         # Pinned staging pool (GPU<->CPU staging) size in GB
+export IAXL_STAGING_SLOT_SIZE_KB=${IAXL_STAGING_SLOT_SIZE_KB:-16}         # Staging allocation granularity in KiB (e.g. 8, 16, 32)
 export IAXL_KVSTORE_SKIP_COMPRESSION_LAYERS=${IAXL_KVSTORE_SKIP_COMPRESSION_LAYERS:-1} # Store the first N KV layers without compression
 IAXL_DDR_POOL_TOTAL_SIZE_GB="${IAXL_DDR_POOL_TOTAL_SIZE_GB:-$(ddr_pool_total_size_gb "$NUM_WORKERS")}" || return 1 2>/dev/null || exit 1
 export IAXL_DDR_POOL_TOTAL_SIZE_GB # DDR (host) cache pool budget across all ranks in GB (default 80% of host RAM, each rank limited to 80% of one NUMA node)

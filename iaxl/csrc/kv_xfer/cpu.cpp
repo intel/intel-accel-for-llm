@@ -78,7 +78,7 @@ void copy_chunk(context_t ctx, char *cpu_base, int64_t chunk_index, bool h2d) {
 void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
                        const std::vector<char *> &cpu_ptrs, bool h2d) {
     if (chunk_indices.size() != cpu_ptrs.size()) {
-        throw std::invalid_argument("Chunk index and scratch buffer counts must match");
+        throw std::invalid_argument("Chunk index and staging buffer counts must match");
     }
     for (size_t chunk = 0; chunk < chunk_indices.size(); chunk++)
         copy_chunk(ctx, cpu_ptrs[chunk], chunk_indices[chunk], h2d);
