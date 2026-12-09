@@ -14,9 +14,8 @@
 namespace kv_pool {
 
 StagingPool::StagingPool(size_t bytes, bool pin_memory) {
-    slot_bytes_ = static_cast<int64_t>(
-                          env_int("IAXL_STAGING_SLOT_SIZE_KB", STAGING_SLOT_BYTES / 1024)) *
-                      1024;
+    // Read through the shared envs table, so every knob is parsed in one place.
+    slot_bytes_ = static_cast<int64_t>(envs.IAXL_STAGING_SLOT_SIZE_KB) * 1024;
     const int64_t num_slots = static_cast<int64_t>(bytes / slot_bytes_);
     IAXL_CHECK(num_slots > 0, "StagingPool: size is below one slot");
     auto t = torch::empty({num_slots, slot_bytes_},
@@ -42,29 +41,36 @@ std::optional<StagingAlloc> StagingPool::allocate(int64_t pages, int64_t page_by
     IAXL_CHECK(pages >= 0 && page_bytes > 0, "StagingPool::allocate: bad request");
     const int64_t slots_per_page = (page_bytes + slot_bytes_ - 1) / slot_bytes_;
 
-    // All or nothing: count fitting pages, lowest address first, and stop once enough.
+    // All or nothing, lowest address first. The ranges to cut are recorded on the way
+    // and reused below, so free_ is walked once instead of twice per allocation.
+    struct Slice {
+        int64_t start;
+        int64_t length;
+        int64_t take;
+    };
+    std::vector<Slice> slices;
+    slices.reserve(static_cast<size_t>(pages));
     int64_t fitting_pages = 0;
-    for (auto it = free_.begin(); it != free_.end() && fitting_pages < pages; ++it)
-        fitting_pages += it->second / slots_per_page;
+    for (auto it = free_.begin(); it != free_.end() && fitting_pages < pages; ++it) {
+        const int64_t take = std::min(it->second / slots_per_page, pages - fitting_pages);
+        if (take == 0)
+            continue;
+        slices.push_back(Slice{it->first, it->second, take});
+        fitting_pages += take;
+    }
     if (fitting_pages < pages)
         return std::nullopt;
 
-    // Cut the pages from the same ranges in place; ranges past the last one used stay untouched.
+    // Cut the recorded ranges in place; anything past the last one used stays untouched.
     StagingAlloc allocation{{}, slots_per_page};
-    allocation.indices.reserve(pages);
-    for (auto it = free_.begin(); static_cast<int64_t>(allocation.indices.size()) < pages;) {
-        const auto [start, length] = *it;
-        const int64_t take = std::min(length / slots_per_page,
-                                      pages - static_cast<int64_t>(allocation.indices.size()));
-        for (int64_t j = 0; j < take; j++)
-            allocation.indices.push_back(start + j * slots_per_page);
-        if (take == 0) {
-            ++it;
-            continue;
-        }
-        it = free_.erase(it);
-        if (length > take * slots_per_page)
-            it = std::next(free_.emplace_hint(it, start + take * slots_per_page, length - take * slots_per_page));
+    allocation.indices.reserve(static_cast<size_t>(pages));
+    for (const Slice &slice : slices) {
+        for (int64_t j = 0; j < slice.take; j++)
+            allocation.indices.push_back(slice.start + j * slots_per_page);
+        auto it = free_.erase(free_.find(slice.start));
+        if (slice.length > slice.take * slots_per_page)
+            free_.emplace_hint(it, slice.start + slice.take * slots_per_page,
+                               slice.length - slice.take * slots_per_page);
     }
     used_ += pages * slots_per_page;
     allocate_count_++;

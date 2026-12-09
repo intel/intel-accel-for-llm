@@ -6,6 +6,7 @@
 #include <pybind11/stl.h>
 
 #include "context.h"
+#include "env.h"
 #include "kv_pool.h"
 #include "kv_xfer_rdma.h"
 #include "kv_zip.h"
@@ -50,7 +51,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     m.def("register_kv_pool_cpu", &kv_pool::register_kv_pool_cpu, py::arg("name"), py::arg("tensor"),
           py::return_value_policy::reference);
-    m.attr("STAGING_SLOT_BYTES") = kv_pool::STAGING_SLOT_BYTES;
+    // The configured slot size, not a compile-time constant: it follows
+    // IAXL_STAGING_SLOT_SIZE_KB like the pool itself does.
+    m.attr("STAGING_SLOT_BYTES") = static_cast<int64_t>(envs.IAXL_STAGING_SLOT_SIZE_KB) * 1024;
     py::class_<kv_pool::StagingAlloc>(m, "StagingAlloc", "Staging slots of one allocation")
         .def_readonly("indices", &kv_pool::StagingAlloc::indices)
         .def_readonly("slots_per_page", &kv_pool::StagingAlloc::slots_per_page);

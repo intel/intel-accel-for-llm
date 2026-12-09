@@ -282,10 +282,10 @@ const Ops &rdma_ops() {
     return ops;
 }
 
-context_t rdma_context_create(const KVPool &remote, const KVPool &local_view) {
+context_t rdma_context_create(const KVPool &remote, const KVPool &local) {
     IAXL_CHECK(remote.device == PoolDevice::Remote, "rdma_context_create: pool is not remote");
     Rdma &r = Rdma::get();
-    XferContext *x = new XferContext{&remote, local_view, nullptr, nullptr};
+    XferContext *x = new XferContext{&remote, local, nullptr, nullptr};
     {
         std::lock_guard<std::mutex> lock(r.mu);
         auto it = r.remote_dlists.find(remote.name);
