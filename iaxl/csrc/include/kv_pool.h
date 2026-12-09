@@ -37,7 +37,7 @@ namespace kv_pool {
 enum class PoolDevice : uint8_t { CPU, GPU, Remote };
 
 struct KVPool {
-    std::string name;   // registry key: KV cache layer -> tensor_key, ScratchPool -> "staging"
+    std::string name;   // registry key: KV cache layer -> tensor_key, StagingPool -> "staging"
     uintptr_t base = 0;
     PoolDevice device = PoolDevice::CPU;
     int dev_id = -1;    // GPU device index (the client's for Remote)
@@ -265,32 +265,32 @@ class Storage {
     std::unique_ptr<Impl> impl_;
 };
 
-// ---- scratch pool (scratch.cpp) ----
+// ---- staging pool (staging.cpp) ----
 // One pinned [num_slots, slot_bytes] uint8 tensor registered as the slot pool NAME.
-// Slot size is IAXL_SCRATCH_SLOT_SIZE_KB (default 16). A page takes
+// Slot size is IAXL_STAGING_SLOT_SIZE_KB (default 16). A page takes
 // cdiv(page_bytes, slot_bytes) consecutive slots and its CPU block index
 // is its first slot. Pages of one allocation need not be adjacent: they are cut page by page
 // from the free slot ranges, lowest address first, so released space is reusable at once
 // whatever order transfers finish in. Not thread-safe: call it from one thread.
-inline constexpr int64_t SCRATCH_SLOT_BYTES = 16 * 1024;
+inline constexpr int64_t STAGING_SLOT_BYTES = 16 * 1024;
 
-struct ScratchAlloc {
+struct StagingAlloc {
     std::vector<int64_t> indices; // first slot of every page
     int64_t slots_per_page = 0;
 };
 
-class ScratchPool {
+class StagingPool {
   public:
     static constexpr const char *NAME = "staging";
 
-    ScratchPool(size_t bytes, bool pin_memory);
-    ~ScratchPool();
-    ScratchPool(const ScratchPool &) = delete;
-    ScratchPool &operator=(const ScratchPool &) = delete;
+    StagingPool(size_t bytes, bool pin_memory);
+    ~StagingPool();
+    StagingPool(const StagingPool &) = delete;
+    StagingPool &operator=(const StagingPool &) = delete;
 
     // nullopt when the pages do not fit; nothing changes then.
-    std::optional<ScratchAlloc> allocate(int64_t pages, int64_t page_bytes);
-    void release(const ScratchAlloc &allocation);
+    std::optional<StagingAlloc> allocate(int64_t pages, int64_t page_bytes);
+    void release(const StagingAlloc &allocation);
     void close(); // unregisters the pool and frees the tensor
 
     int64_t num_slots() const { return num_slots_; }
@@ -301,7 +301,7 @@ class ScratchPool {
 
   private:
     int64_t num_slots_ = 0;
-    int64_t slot_bytes_ = SCRATCH_SLOT_BYTES;
+    int64_t slot_bytes_ = STAGING_SLOT_BYTES;
     int64_t used_ = 0;
     std::map<int64_t, int64_t> free_; // start -> length; neighbours are always merged
     uint64_t allocate_count_ = 0;

@@ -26,7 +26,7 @@ void kv_zip_decompress_batch(const std::vector<const char *> &data_ptrs,
 // Pool-free entry points for equally sized contiguous CPU buffers of one dtype.
 // Compress in_bufs[i] (nbytes each) into out_bufs[i] (malloc'ed, out_sizes[i] bytes); the output
 // vectors are resized. Like the pool path, a buffer split into several segments
-// (IAXL_ZIP_SEGMENT_SIZE_KB) is used as scratch and holds garbage afterwards.
+// (IAXL_ZIP_SEGMENT_SIZE_KB) is used as staging and holds garbage afterwards.
 void kv_zip_compress_tensors(const std::vector<char *> &in_bufs, size_t nbytes,
                              at::ScalarType dtype, std::vector<char *> &out_bufs,
                              std::vector<size_t> &out_sizes);

@@ -17,8 +17,8 @@ from ..utils.profiler import (
 )
 from ..envs import envs
 from ..torch_ext import Record
-from ..torch_ext import Context, GpuTransferDirection, ScratchAlloc
-from ..torch_ext import ScratchPool as SlotPool
+from ..torch_ext import Context, GpuTransferDirection, StagingAlloc
+from ..torch_ext import StagingPool as StagingPool
 from ..torch_ext import Mem, Storage
 from ..torch_ext import task_queue_set_bundles_priority, task_queue_sort_priority_level
 from .. import torch_ext as _iqt
@@ -44,7 +44,7 @@ def get_accelerator_device() -> str:
 @dataclass
 class Task:
     ctx: Any = None
-    allocation: Optional[ScratchAlloc] = None  # release once done
+    allocation: Optional[StagingAlloc] = None  # release once done
 
     label: str = None
     tensor_key: str = None
@@ -114,7 +114,7 @@ class KVFlow:
 
         self.cache_size_bytes = int(cache_size_gb * 1024**3)
 
-        self.chunk_pool: Optional[SlotPool] = None
+        self.chunk_pool: Optional[StagingPool] = None
         self._registered: List[str] = []  # KV pools registered by this instance
         self._pending_puts: Dict[int, Task] = {}
         self._pending_gets: Dict[int, Task] = {}
@@ -178,7 +178,7 @@ class KVFlow:
             # The RDMA path keeps one descriptor list per page geometry, which the slot pool's
             # per-layer staging view supplies.
             pin = self.device_type is not None
-            self.chunk_pool = SlotPool(int(envs.IAXL_SCRATCH_POOL_SIZE_GB * 1024**3), pin_memory=pin)
+            self.chunk_pool = StagingPool(int(envs.IAXL_STAGING_POOL_SIZE_GB * 1024**3), pin_memory=pin)
             logger.info("%s", self.chunk_pool.status())
 
     def close(self):
@@ -189,13 +189,13 @@ class KVFlow:
             _iqt.unregister_kv_pool(name)
         self._registered.clear()
 
-    def _allocate(self, count: int, tensor_key: str) -> ScratchAlloc:
+    def _allocate(self, count: int, tensor_key: str) -> StagingAlloc:
         # Layers may have different page sizes; the pool was registered by name (here or rpc.py).
         page_bytes = _iqt.get_kv_pool(tensor_key).page_bytes
         rounds, start = 0, 0.0
         while (allocation := self.chunk_pool.allocate(count, page_bytes)) is None:
             if not (self._pending_puts or self._pending_gets):
-                raise RuntimeError(f"ScratchPool exhausted: need {count}, {self.chunk_pool.status()}")
+                raise RuntimeError(f"StagingPool exhausted: need {count}, {self.chunk_pool.status()}")
             if rounds == 1:
                 start = time.perf_counter()
             rounds += 1
@@ -203,7 +203,7 @@ class KVFlow:
                 for task in list(pending.values()):
                     wait_fn({task.tensor_key: task}, wait=False)
         if rounds > 1:
-            logger.warning("ScratchPool exhausted: waited %.3f ms (%d rounds) for %d blocks",
+            logger.warning("StagingPool exhausted: waited %.3f ms (%d rounds) for %d blocks",
                            (time.perf_counter() - start) * 1e3, rounds, count)
         return allocation
 
