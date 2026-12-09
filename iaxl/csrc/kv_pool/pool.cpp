@@ -99,14 +99,19 @@ const KVPool &register_with_tensor(KVPool pool, const torch::Tensor *t) {
         IAXL_CHECK(same_geometry(it->second, pool), "pool re-registered with a different tensor");
         return it->second;
     }
-    // A packed block-outermost buffer carries several views of different page sizes and
-    // element types, so GPU and Remote pools may share a base freely: a view only
-    // reinterprets bytes of the buffer. Local CPU pools still describe the same geometry.
-    const bool packed = pool.device == PoolDevice::GPU || pool.device == PoolDevice::Remote;
-    for (auto &[_, other] : r.pools)
-        if (!packed && other.base == pool.base)
-            IAXL_CHECK(other.shape == pool.shape && other.elem_size == pool.elem_size,
-                       "pools sharing one buffer must have the same geometry");
+    // Pools may share one buffer on every device, with different page shapes and element
+    // types: that is how a hybrid model overlays the bytes a mamba layer reads as int8 and
+    // an attention layer reads as float32, and how a packed block-outermost cache carries
+    // several page sizes. Each pool reads its pages through its own base, chunk_stride and
+    // page_bytes and picks shuffle and lossy mask from its own dtype, so nothing has to
+    // agree across pools sharing a base. What stays checked is the property that makes
+    // those offsets meaningful: a page fits inside its stride, and every byte the pool
+    // addresses belongs to the storage it was registered with.
+    IAXL_CHECK(pool.page_bytes <= pool.chunk_stride, "a page must fit inside its chunk stride");
+    if (pool.storage_bytes > 0)
+        IAXL_CHECK(pool.base >= pool.storage_base &&
+                       pool.base - pool.storage_base + pool.total_bytes <= pool.storage_bytes,
+                   "a pool must stay inside the storage it was registered with");
     if (t)
         r.tensors.emplace(pool.name, *t);
     const KVPool &p = r.pools.emplace(pool.name, std::move(pool)).first->second;
