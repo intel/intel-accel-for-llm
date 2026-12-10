@@ -148,7 +148,7 @@ nixlDlistH *local_dlist(Rdma &r, const KVPool &local, const KVPool &remote) {
             return sd.handle;
 
     // `local` is the staging view: num_blocks already counts only the starts whose whole page
-    // fits, and page_bytes is the page length. KVPool::view_align_to() owns that arithmetic.
+    // fits, and page_bytes is the page length. KVPool::staging_view_align_to() owns that arithmetic.
     IAXL_CHECK(local.page_bytes == page, "staging view does not match the remote page size");
     const int64_t num_starts = local.num_blocks;
     nixl_xfer_dlist_t descs(DRAM_SEG, num_starts);

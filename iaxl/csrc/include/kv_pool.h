@@ -74,7 +74,7 @@ struct KVPool {
     // This pool as the staging view for pages of `kv`: a view whose page is kv.page_bytes long
     // and starts at any slot of this pool without running past the last one. A pool whose block
     // already equals the page returns an equivalent view.
-    KVPool view_align_to(const KVPool &kv) const;
+    KVPool staging_view_align_to(const KVPool &kv) const;
 
     // ptrs[i] = block_ptr(idx[i]); only at the Ops::copy_chunks_batch boundary.
     std::vector<char *> block_ptrs(const std::vector<int64_t> &idx) const;

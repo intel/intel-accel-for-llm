@@ -18,7 +18,7 @@ void KVPool::check_indices(const std::vector<int64_t> &idx) const {
         IAXL_CHECK(i >= 0 && i < num_blocks, "block index out of range");
 }
 
-KVPool KVPool::view_align_to(const KVPool &kv) const {
+KVPool KVPool::staging_view_align_to(const KVPool &kv) const {
     // One formula for both pool kinds: this pool's page_bytes is the staging granularity.
     // A fixed pool's block is already one page (slots_per_page == 1); a slot pool cuts the page
     // into cdiv(page_bytes, slot) slots. The codec picks shuffle / lossy masks by element type,

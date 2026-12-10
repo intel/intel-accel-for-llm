@@ -45,7 +45,7 @@ class Context {
         IAXL_CHECK(cpu_pool.device == PoolDevice::CPU, "cpu_pool is not in CPU memory");
         // A slot pool view keeps the CPU pool's memory and redefines a block with the GPU /
         // Remote layer's page size and dtype.
-        ctx.cpu_pool_ = cpu_pool.view_align_to(*ctx.pool_);
+        ctx.cpu_pool_ = cpu_pool.staging_view_align_to(*ctx.pool_);
 
         const kv_pool::KVPool &p = *ctx.pool_;
         if (p.device == PoolDevice::Remote) {
