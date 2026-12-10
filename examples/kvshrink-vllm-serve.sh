@@ -2,6 +2,7 @@
 # Start vLLM with the KVShrink connector. MODEL, TP_SIZE and DP_SIZE come from setvars.sh; the
 # environment or a recipe's setvars.pre.sh can set the other options:
 #   PORT (8000), MAX_MODEL_LEN (32765), BLOCK_SIZE (unset: vLLM's default)
+#   VLLM_ENABLE_PREFIX_CACHING (1: enable prefix caching, default: 0)
 #   VLLM_SERVE_EXTRA_ARGS    more `vllm serve` options, appended to the defaults
 #   VLLM_SERVE_CMDLINE_ARGS  escape hatch: replaces the default options (everything except the model,
 #                            parallelism, --block-size, the connector and VLLM_SERVE_EXTRA_ARGS)
@@ -22,7 +23,11 @@ fi
 block_args=()
 [[ -n "$BLOCK_SIZE" ]] && block_args=(--block-size "$BLOCK_SIZE")
 
-serve_args=(--trust-remote-code --max-model-len "${MAX_MODEL_LEN:-32765}" --port "${PORT:-8000}" --no-enable-prefix-caching)
+prefix_cache_arg=--no-enable-prefix-caching
+if [[ "${VLLM_ENABLE_PREFIX_CACHING:-0}" == 1 ]]; then
+    prefix_cache_arg=--enable-prefix-caching
+fi
+serve_args=(--trust-remote-code --max-model-len "${MAX_MODEL_LEN:-32765}" --port "${PORT:-8000}" "$prefix_cache_arg")
 # vLLM CPU inference sizes its KV cache from VLLM_CPU_KVCACHE_SPACE (GiB) instead.
 [[ "$DEVICE" == cpu ]] || serve_args+=(--gpu-memory-utilization 0.8)
 if [[ -n "${VLLM_SERVE_CMDLINE_ARGS:-}" ]]; then
