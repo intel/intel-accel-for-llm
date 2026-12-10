@@ -3,8 +3,8 @@
 
 #include <torch/extension.h>
 
+#include <map>
 #include <mutex>
-#include <unordered_map>
 
 #include "iaxl_common.h"
 #include "kv_pool.h"
@@ -72,8 +72,13 @@ namespace {
 
 struct Registry {
     std::mutex mu;
-    std::unordered_map<std::string, KVPool> pools;
-    std::unordered_map<std::string, torch::Tensor> tensors; // keeps CPU/GPU pools alive
+    // `std::map`, not `unordered_map`: registration hands out `&it->second` and callers keep
+    // that raw pointer in `Context::pool_` for the life of a transfer. An unordered_map
+    // rehashes on insert and invalidates every such pointer, which corrupted the heap and
+    // surfaced as a segfault inside an unrelated packaged_task. A node-based map keeps every
+    // element's address stable across inserts, so the pointer stays valid.
+    std::map<std::string, KVPool> pools;
+    std::map<std::string, torch::Tensor> tensors; // keeps CPU/GPU pools alive
     std::vector<PoolHooks> hooks;
 };
 
