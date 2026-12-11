@@ -230,7 +230,6 @@ class KVStoreService:
         self._check_topology(req)
         if self.kvstore is not None:
             raise RuntimeError("kv_caches already registered")
-        block_dim = req["block_dim"]
         kv_caches = {}
         for name, t in req["layers"].items():
             dtype = getattr(torch, t["dtype"])
@@ -238,10 +237,11 @@ class KVStoreService:
             rt = RemoteTensor(peer, t["base"], shape, dtype, t["dev_id"])
             # One Remote pool per layer name; hybrid layers sharing a buffer share its RDMA dlist.
             torch_ext.register_kv_pool_remote(name, peer, rt.base, list(shape), rt.element_size(),
-                                              dtype, rt.dev_id, block_dim)
+                                              dtype, rt.dev_id,
+                                              t.get("chunk_stride", 0))
             self.remote_names.append(name)
             kv_caches[name] = rt
-        self.kvstore = KVStoreLocal(model_name=req["model_name"], block_dim=block_dim, kv_caches=kv_caches,
+        self.kvstore = KVStoreLocal(model_name=req["model_name"], kv_caches=kv_caches,
                                     rank=self.rank, tp_size=self.tp_size)
         self._set_layers(self.kvstore.layer_names)
         return pack_json({"layer_names": self.layer_names})

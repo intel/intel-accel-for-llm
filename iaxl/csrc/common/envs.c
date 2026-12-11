@@ -81,6 +81,7 @@ __attribute__((constructor(101))) void envs_init(void) {
     envs.IAXL_ZIP_SRC_CAP = env_int("IAXL_ZIP_SRC_CAP", 256 * 1024);
     envs.IAXL_ZIP_DST_CAP = env_int("IAXL_ZIP_DST_CAP", 256 * 1024);
     envs.IAXL_ZIP_LEVEL = env_int("IAXL_ZIP_LEVEL", 1);
+    envs.IAXL_STAGING_SLOT_SIZE_KB = env_int("IAXL_STAGING_SLOT_SIZE_KB", 16);
     if (envs.IAXL_ZIP_LEVEL < 1 || envs.IAXL_ZIP_LEVEL > 9) {
         fprintf(stderr, "[iaxl] ERROR: IAXL_ZIP_LEVEL=%d is out of range; expected 1-9\n",
                 envs.IAXL_ZIP_LEVEL);

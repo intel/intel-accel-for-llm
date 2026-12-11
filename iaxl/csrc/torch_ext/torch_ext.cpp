@@ -6,6 +6,7 @@
 #include <pybind11/stl.h>
 
 #include "context.h"
+#include "env.h"
 #include "kv_pool.h"
 #include "kv_xfer_rdma.h"
 #include "kv_zip.h"
@@ -31,18 +32,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_readonly("name", &kv_pool::KVPool::name)
         .def_readonly("base", &kv_pool::KVPool::base)
         .def_readonly("shape", &kv_pool::KVPool::shape)
-        .def_readonly("chunk_dim", &kv_pool::KVPool::chunk_dim)
         .def_readonly("elem_size", &kv_pool::KVPool::elem_size)
         .def_readonly("num_blocks", &kv_pool::KVPool::num_blocks)
-        .def_readonly("block_bytes", &kv_pool::KVPool::block_bytes)
+        .def_readonly("page_bytes", &kv_pool::KVPool::page_bytes)
         .def_readonly("total_bytes", &kv_pool::KVPool::total_bytes)
         .def_property_readonly("dtype",
                                [](const kv_pool::KVPool &p) { return static_cast<at::ScalarType>(p.dtype); })
         .def("block_ptr",
-             [](const kv_pool::KVPool &p, int64_t idx, int64_t o) {
-                 return reinterpret_cast<uintptr_t>(p.block_ptr(idx, o));
+             [](const kv_pool::KVPool &p, int64_t idx) {
+                 return reinterpret_cast<uintptr_t>(p.block_ptr(idx));
              },
-             py::arg("idx"), py::arg("o") = 0)
+             py::arg("idx"))
         .def("block_index",
              [](const kv_pool::KVPool &p, uintptr_t ptr) {
                  return p.block_index(reinterpret_cast<const void *>(ptr));
@@ -50,18 +50,39 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("ptr"));
 
     m.def("register_kv_pool_cpu", &kv_pool::register_kv_pool_cpu, py::arg("name"), py::arg("tensor"),
-          py::arg("chunk_dim") = 0, py::return_value_policy::reference);
-    m.def("register_kv_pool_gpu", &kv_pool::register_kv_pool_gpu, py::arg("name"), py::arg("tensor"),
-          py::arg("chunk_dim"), py::return_value_policy::reference);
+          py::return_value_policy::reference);
+    // The configured slot size, not a compile-time constant: it follows
+    // IAXL_STAGING_SLOT_SIZE_KB like the pool itself does.
+    m.attr("STAGING_SLOT_BYTES") = static_cast<int64_t>(envs.IAXL_STAGING_SLOT_SIZE_KB) * 1024;
+    py::class_<kv_pool::StagingAlloc>(m, "StagingAlloc", "Staging slots of one allocation")
+        .def_readonly("indices", &kv_pool::StagingAlloc::indices)
+        .def_readonly("slots_per_page", &kv_pool::StagingAlloc::slots_per_page);
+    py::class_<kv_pool::StagingPool> staging(m, "StagingPool",
+                                             "Pinned staging slots shared by every page size");
+    staging.attr("NAME") = kv_pool::StagingPool::NAME;
+    staging.def(py::init<size_t, bool>(), py::arg("bytes"), py::arg("pin_memory") = true)
+        .def("allocate", &kv_pool::StagingPool::allocate, py::arg("pages"), py::arg("page_bytes"))
+        .def("release", &kv_pool::StagingPool::release, py::arg("allocation"))
+        .def("close", &kv_pool::StagingPool::close)
+        .def_property_readonly("num_slots", &kv_pool::StagingPool::num_slots)
+        .def_property_readonly("slot_bytes", &kv_pool::StagingPool::slot_bytes)
+        .def("available_count", &kv_pool::StagingPool::available)
+        .def("total_bytes", &kv_pool::StagingPool::total_bytes)
+        .def("status", &kv_pool::StagingPool::status);
+    m.def("register_kv_pool_gpu", &kv_pool::register_kv_pool_gpu, py::arg("name"),
+          py::arg("tensor"), py::return_value_policy::reference);
     m.def(
         "register_kv_pool_remote",
         [](std::string name, const std::string &peer, uintptr_t base, const std::vector<int64_t> &shape,
-           int64_t elem_size, at::ScalarType dtype, int dev_id, int chunk_dim) -> const kv_pool::KVPool & {
+           int64_t elem_size, at::ScalarType dtype, int dev_id,
+           int64_t chunk_stride) -> const kv_pool::KVPool & {
             return kv_pool::register_kv_pool_remote(std::move(name), peer, base, shape, elem_size,
-                                                    static_cast<int32_t>(dtype), dev_id, chunk_dim);
+                                                    static_cast<int32_t>(dtype), dev_id,
+                                                    chunk_stride);
         },
         py::arg("name"), py::arg("peer"), py::arg("base"), py::arg("shape"), py::arg("elem_size"),
-        py::arg("dtype"), py::arg("dev_id"), py::arg("chunk_dim"), py::return_value_policy::reference);
+        py::arg("dtype"), py::arg("dev_id"), py::arg("chunk_stride") = 0,
+        py::return_value_policy::reference);
     m.def("unregister_kv_pool", &kv_pool::unregister_kv_pool, py::arg("name"));
     m.def("get_kv_pool", &kv_pool::get_kv_pool, py::arg("name"), py::return_value_policy::reference);
     m.def("find_kv_pool", &kv_pool::find_kv_pool, py::arg("name"), py::return_value_policy::reference);
@@ -161,7 +182,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         },
         "Compress each tensor (contiguous CPU, all of one dtype and byte size) into a uint8\n"
         "tensor holding its block. Tensors split into segments (IAXL_ZIP_SEGMENT_SIZE_KB) are\n"
-        "used as scratch and hold garbage afterwards.",
+        "used as staging and hold garbage afterwards.",
         py::arg("tensors"), py::call_guard<py::gil_scoped_release>());
     m.def(
         "decompress_tensors",

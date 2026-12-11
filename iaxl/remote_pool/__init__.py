@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Remote memory pool: the whole KVStore (KVFlow, scratch pool, compression, DRAM
+"""Remote memory pool: the whole KVStore (KVFlow, staging pool, compression, DRAM
 pool, persistence) runs in a daemon on another node; vLLM workers keep only the
 `KVStoreRemote` shell (kvstore_remote). The daemon moves KV blocks itself over
 RDMA (NIXL/UCX): put = RDMA READ of client VRAM, get = RDMA WRITE into client
