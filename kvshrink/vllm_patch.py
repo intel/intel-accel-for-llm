@@ -2,6 +2,8 @@
 """vLLM general plugin (entry point group ``vllm.general_plugins``)."""
 
 import dataclasses
+import inspect
+import os
 import sys
 
 from vllm.logger import init_logger
@@ -68,6 +70,144 @@ def _patch_mamba_block_size_validator() -> None:
     rebuild_dataclass(VllmConfig, force=True)
 
 
+def _force_external() -> bool:
+    """Every KV block must come from the connector, not the local prefix cache."""
+    return os.getenv("KVSHRINK_FORCE_EXTERNAL", "0") == "1"
+
+
+def _takes_max_cache_hit_length(func) -> bool:
+    """Whether a vLLM prefix-lookup method accepts the 0.33 `max_cache_hit_length` argument."""
+    return "max_cache_hit_length" in inspect.signature(func).parameters
+
+
+def _patch_force_external() -> None:
+    """Zero the local prefix lookup so the connector supplies the whole prefix.
+
+    Prefix caching stays on, so vLLM still hashes blocks and still produces the
+    mamba boundary hand-offs the connector saves.
+    """
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    orig_connector = KVCacheManager.get_computed_blocks_for_connector
+    orig = KVCacheManager.get_computed_blocks
+    # vLLM 0.32 and older take only the request; 0.33 added max_cache_hit_length.
+    # Forward the extra argument only where the original accepts it.
+    connector_takes_length = _takes_max_cache_hit_length(orig_connector)
+    plain_takes_length = _takes_max_cache_hit_length(orig)
+
+    def get_computed_blocks_for_connector(self, request, max_cache_hit_length=None):
+        if _force_external():
+            return self.empty_kv_cache_blocks, 0, 0, False
+        if connector_takes_length:
+            return orig_connector(self, request, max_cache_hit_length)
+        return orig_connector(self, request)
+
+    def get_computed_blocks(self, request, max_cache_hit_length=None):
+        if _force_external():
+            return self.empty_kv_cache_blocks, 0, 0
+        if plain_takes_length:
+            return orig(self, request, max_cache_hit_length)
+        return orig(self, request)
+
+    KVCacheManager.get_computed_blocks_for_connector = get_computed_blocks_for_connector
+    KVCacheManager.get_computed_blocks = get_computed_blocks
+    logger.info(
+        "KVShrink force-external patch registered (active when "
+        "KVSHRINK_FORCE_EXTERNAL=1): KVCacheManager local prefix lookup disabled"
+    )
+
+
+def declare_builtin_attention_hooks() -> None:
+    """Declare vLLM's own attention layers as already carrying a per-layer hook.
+
+    ``Attention`` and ``MLAAttention`` bracket their cache writes with
+    ``unified(_mla)_attention_with_output``, so a model that registers one of them
+    directly needs no patch from us. Declaring them keeps the connector's rule the
+    same for every layer: hooked means declared, never inferred from the code.
+    """
+    try:
+        from vllm.model_executor.layers.attention.attention import Attention
+        from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+    except Exception:  # vLLM too old for these modules
+        return
+    for cls in (Attention, MLAAttention):
+        declare_hooked_class(cls)
+
+
+def _patch_qsa_per_layer() -> None:
+    """Wrap Qwen4Exp QSA attention with per-layer load/save hooks."""
+    try:
+        from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+        from vllm.distributed.kv_transfer import (
+            get_kv_transfer_group,
+            has_kv_transfer_group,
+        )
+        from vllm.model_executor.layers.attention.attention import (
+            get_attention_context,
+        )
+    except Exception:  # vLLM too old for these helpers
+        return
+
+    # qsa.py and model.py import each other, so importing the submodule before
+    # the model exists raises. Once the model is built it is already cached.
+    module = sys.modules.get("vllm.models.qwen4_exp.nvidia.qsa")
+    if module is None:
+        try:
+            from vllm.models.qwen4_exp.nvidia import qsa as module  # type: ignore[no-redef]
+        except Exception:  # not this model, or not imported yet
+            return
+
+    cls = getattr(module, "Qwen4ExpQSAAttention", None)
+    if cls is None:
+        return
+    original = cls._run_qsa
+    if getattr(original, "_iaxl_per_layer", False):
+        return
+
+    @eager_break_during_capture  # outermost: wait/save run in the eager segment
+    def _run_qsa(self, projected_qk, positions, query, key, value, output,
+                 output_gate, qkv):
+        if not has_kv_transfer_group():
+            return original(self, projected_qk, positions, query, key, value,
+                            output, output_gate, qkv)
+        connector = get_kv_transfer_group()
+        if not connector.has_connector_metadata():
+            return original(self, projected_qk, positions, query, key, value,
+                            output, output_gate, qkv)
+        layer_name = self.layer_name
+        attn_metadata, _, kv_cache, _ = get_attention_context(layer_name)
+        if attn_metadata is None:
+            return original(self, projected_qk, positions, query, key, value,
+                            output, output_gate, qkv)
+        connector.wait_for_layer_load(layer_name)
+        result = original(self, projected_qk, positions, query, key, value,
+                          output, output_gate, qkv)
+        connector.save_kv_layer(layer_name, kv_cache, attn_metadata)
+        return result
+
+    _run_qsa._iaxl_per_layer = True
+    cls._run_qsa = _run_qsa
+    # This bracket moves only the main attention cache. The compressed indexer
+    # cache uses the connector's hookless load/save fallback.
+    declare_hooked_class(cls)
+    logger.info("QSA per-layer KV transfer patch installed")
+
+
+def install_per_layer_patches() -> None:
+    """Call once the model is built; the worker connector does this."""
+    declare_builtin_attention_hooks()
+    _patch_qsa_per_layer()
+
+
+def declare_hooked_class(module_class: type) -> None:
+    """Mark a class whose forward a patch wired to the per-layer hook.
+
+    The mark lives on the class, so the connector sees it even if the patch
+    module was imported twice (plugin entry point and package import).
+    """
+    module_class._iaxl_per_layer = True
+
+
 def patch_kimi_k3_mla_kv_transfer() -> None:
     """Hook Kimi-K3's MLA layers into the KV connector; no-op unless the model loaded them."""
     mla_module = sys.modules.get("vllm.models.kimi_k3.nvidia.mla")
@@ -110,6 +250,7 @@ def register() -> None:
     _patch_mamba_cache_mode()
     _patch_mamba_block_size_validator()
     MambaModelConfig._mamba_align_patched = True
+    _patch_force_external()
     logger.info(
         "Mamba align patch registered: MambaModelConfig.verify_and_update_config, "
         "VllmConfig.validate_mamba_block_size"
