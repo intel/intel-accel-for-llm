@@ -349,8 +349,9 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         self, scheduler_output: SchedulerOutput, req_id: str
     ) -> list[list[int]]:
         # Copy the current snapshot so later CoW moves cannot change it. A
-        # cached decode without new blocks has no current snapshot in either
-        # vLLM 0.29 or 0.33, so keep the request's previous table.
+        # cached request in vLLM 0.29 can be absent from the snapshot when
+        # it has neither new blocks nor a boundary offload. vLLM 0.33
+        # includes every scheduled request.
         state = scheduler_output.kv_connector_block_state
         if hasattr(state, "get_block_ids"):
             block_ids = state.get_block_ids(req_id)
