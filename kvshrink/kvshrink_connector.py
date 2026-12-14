@@ -53,7 +53,14 @@ LOAD_PRIORITY_P0 = 0
 LOAD_PRIORITY_P1 = 1
 LOAD_PRIORITY_P2 = 2
 
-_SYNC_ALLOWED_ARCHITECTURES = frozenset({"Qwen3ForCausalLM"})
+_SYNC_ALLOWED_ARCHITECTURES = frozenset({
+    "DeepseekV3ForCausalLM",
+    "LlamaForCausalLM",
+    "MiniMaxM2ForCausalLM",
+    "Qwen2ForCausalLM",
+    "Qwen3ForCausalLM",
+    "Qwen3MoeForCausalLM",
+})
 
 
 @dataclass
@@ -140,25 +147,6 @@ class Group:
     label: Optional[str]
 
 
-def _sync_allowed(
-    vllm_config: VllmConfig,
-    kv_cache_config: KVCacheConfig,
-    groups: dict[int, Group],
-) -> bool:
-    """Whether every cache is known to support synchronous loading."""
-    if not set(vllm_config.model_config.architectures) & _SYNC_ALLOWED_ARCHITECTURES:
-        return False
-    if kv_cache_config.needs_kv_cache_zeroing:
-        return False
-    layer_indices = [
-        extract_layer_index(layer_name)
-        for group in groups.values()
-        for layer_name in group.layer_names
-    ]
-    # Multiple caches for one transformer layer include hookless side caches.
-    return len(layer_indices) == len(set(layer_indices))
-
-
 @dataclass
 class KVShrinkConnectorMetadata(KVConnectorMetadata):
     reqs_to_load: RequestMetadata
@@ -205,7 +193,9 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 label="mamba" if is_mamba else None,
             )
         self.has_mamba = any(group.is_mamba for group in self.groups.values())
-        self.sync_allowed = _sync_allowed(vllm_config, kv_cache_config, self.groups)
+        self.sync_allowed = not _SYNC_ALLOWED_ARCHITECTURES.isdisjoint(
+            vllm_config.model_config.architectures
+        )
         if self.has_mamba and vllm_config.cache_config.mamba_cache_mode != "align":
             raise ValueError(
                 "KVShrinkConnector on hybrid models requires "
