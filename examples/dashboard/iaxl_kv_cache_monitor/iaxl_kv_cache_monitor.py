@@ -3,7 +3,7 @@
 
 Run inside the IAXL container while vLLM is serving:
 
-    python3 examples/gpu-kv-eviction/iaxl_kv_cache_monitor.py
+    python3 examples/dashboard/iaxl_kv_cache_monitor/iaxl_kv_cache_monitor.py
 
 Open http://127.0.0.1:8088 on the serving host. From a workstation, use
 `ssh -N -L 8088:127.0.0.1:8088 SYS03` and open the same URL locally.
