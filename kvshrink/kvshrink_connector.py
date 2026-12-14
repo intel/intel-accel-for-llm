@@ -195,7 +195,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         self.has_mamba = any(group.is_mamba for group in self.groups.values())
         self.sync_allowed = not _SYNC_ALLOWED_ARCHITECTURES.isdisjoint(
             vllm_config.model_config.architectures
-        )
+        ) and not kv_cache_config.needs_kv_cache_zeroing
         if self.has_mamba and vllm_config.cache_config.mamba_cache_mode != "align":
             raise ValueError(
                 "KVShrinkConnector on hybrid models requires "
