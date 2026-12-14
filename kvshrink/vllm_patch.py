@@ -239,6 +239,7 @@ def patch_kimi_k3_mla_kv_transfer() -> None:
 
     # The hook sits inside the eager break so CUDA graph replay still runs it.
     attention_class._attention = eager_break_during_capture(_attention)
+    declare_hooked_class(attention_class)
     logger.info("Kimi-K3 MLA KV transfer hook registered")
 
 
