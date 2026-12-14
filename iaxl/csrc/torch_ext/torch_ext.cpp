@@ -8,6 +8,7 @@
 #include "context.h"
 #include "env.h"
 #include "kv_pool.h"
+#include "kv_quant/codec.h"
 #include "kv_xfer_rdma.h"
 #include "kv_zip.h"
 
@@ -22,6 +23,23 @@ static std::vector<int64_t> index_vector(const torch::Tensor &indices) {
         throw std::invalid_argument("block indices must be a contiguous 1-D int64 CPU tensor");
     const int64_t *data = indices.data_ptr<int64_t>();
     return {data, data + indices.numel()};
+}
+
+// kv_quant: `pages` as (n, bytes) uint8 CPU rows, checked against the codec's size.
+static uint8_t *page_rows(const torch::Tensor &pages, size_t bytes, const char *what) {
+    if (!pages.is_cpu() || pages.dim() != 2 || pages.scalar_type() != torch::kUInt8 ||
+        !pages.is_contiguous() || static_cast<size_t>(pages.size(1)) != bytes)
+        throw std::invalid_argument(std::string("kv_quant: ") + what +
+                                    " must be a contiguous (n, " + std::to_string(bytes) +
+                                    ") uint8 CPU tensor");
+    return pages.data_ptr<uint8_t>();
+}
+
+static std::vector<int64_t> iota(int64_t n) {
+    std::vector<int64_t> ids(n);
+    for (int64_t i = 0; i < n; i++)
+        ids[i] = i;
+    return ids;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -196,7 +214,76 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::call_guard<py::gil_scoped_release>())
         .def("unzip_is_complete", &Context::unzip_is_complete,
              "Check if unzip OMP work complete (non-blocking)",
+             py::call_guard<py::gil_scoped_release>())
+        .def("quant_open", &Context::quant_open,
+             "Encode this (D2H) context's CPU blocks with `codec` into the CPU pool `quant_pool`\n"
+             "(same block count, block size = the codec's quant_bytes); head_dim / elem_size\n"
+             "describe the bf16 vectors a block holds",
+             py::arg("quant_pool"), py::arg("codec"), py::arg("head_dim"), py::arg("elem_size"))
+        .def(
+            "quant_chunks",
+            [](Context &ctx, const torch::Tensor &ids, uintptr_t event) {
+                const auto blocks = index_vector(ids);
+                py::gil_scoped_release release;
+                ctx.quant_chunks(blocks, event);
+            },
+            "Encode CPU blocks `ids` (1-D int64 CPU tensor) once the transfers submitted so far\n"
+            "are done and CUDA event `event` (torch.cuda.Event.cuda_event, 0 for none, already\n"
+            "recorded) has fired (async, on IAXL's quant thread)",
+            py::arg("ids"), py::arg("event") = 0)
+        .def("xfer_after_quant", &Context::xfer_after_quant,
+             "The transfers submitted to this context from now on start once the encodes\n"
+             "submitted to `save` so far are done (async)",
+             py::arg("save"), py::call_guard<py::gil_scoped_release>())
+        .def("quant_pending", &Context::quant_pending, "Encode tasks submitted and not yet done")
+        .def("quant_wait", &Context::quant_wait, "Wait for the encodes submitted so far",
              py::call_guard<py::gil_scoped_release>());
+
+    // ---- kv_quant: the page codecs on CPU tensors (tests, oracles, CPU-only consumers) ----
+    m.def(
+        "kv_quant_bytes",
+        [](const std::string &codec, int64_t page_bytes, int head_dim, int elem_size) {
+            return iaxl::kv_quant::codec_by_name(codec, page_bytes, head_dim, elem_size)->quant_bytes();
+        },
+        "Bytes of a quantized page of `codec` for pages of page_bytes holding head_dim vectors\n"
+        "of elem_size bytes; raises ValueError for an unknown codec or an unsupported geometry",
+        py::arg("codec"), py::arg("page_bytes"), py::arg("head_dim"), py::arg("elem_size"));
+    m.def(
+        "kv_quant_encode",
+        [](const std::string &codec, const torch::Tensor &pages, torch::Tensor out, int head_dim) {
+            auto c = iaxl::kv_quant::codec_by_name(codec, pages.size(1), head_dim, 2);
+            const uint8_t *src = page_rows(pages, c->page_bytes(), "pages");
+            uint8_t *dst = page_rows(out, c->quant_bytes(), "out");
+            const auto ids = iota(pages.size(0));
+            py::gil_scoped_release release;
+            c->encode(src, c->page_bytes(), dst, c->quant_bytes(), ids.data(), ids.size());
+        },
+        "Encode (n, page_bytes) uint8 CPU rows of bf16 vectors into out (n, quant_bytes)",
+        py::arg("codec"), py::arg("pages"), py::arg("out"), py::arg("head_dim"));
+    m.def(
+        "kv_quant_decode",
+        [](const std::string &codec, const torch::Tensor &quant, torch::Tensor out, int head_dim) {
+            auto c = iaxl::kv_quant::codec_by_name(codec, out.size(1), head_dim, 2);
+            const uint8_t *src = page_rows(quant, c->quant_bytes(), "quant");
+            uint8_t *dst = page_rows(out, c->page_bytes(), "out");
+            const auto ids = iota(quant.size(0));
+            py::gil_scoped_release release;
+            c->decode(src, c->quant_bytes(), dst, c->page_bytes(), ids.data(), ids.size());
+        },
+        "Decode (n, quant_bytes) uint8 CPU rows into out (n, page_bytes): the CPU twin of the\n"
+        "GPU decoder (same math, <= 1 bf16 ulp apart)",
+        py::arg("codec"), py::arg("quant"), py::arg("out"), py::arg("head_dim"));
+    m.def(
+        "kv_quant_tqmse_params",
+        [](int head_dim, int bits) {
+            auto centroids = iaxl::kv_quant::tqmse_centroids(head_dim, bits);
+            auto rotation = iaxl::kv_quant::tqmse_rotation(head_dim);
+            return std::make_pair(
+                torch::tensor(centroids, torch::kFloat),
+                torch::from_blob(rotation.data(), {head_dim, head_dim}, torch::kBFloat16).clone());
+        },
+        "(centroids fp32 [2^bits], rotation P bf16 [head_dim, head_dim]) of tqmse<bits>",
+        py::arg("head_dim"), py::arg("bits"));
 
     m.def(
         "compress_tensors",

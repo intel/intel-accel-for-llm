@@ -118,24 +118,44 @@ bool Context::xfer_wait_stream(pybind11::object cur_stream) {
     return false;
 }
 
+// Context::xfer_mark(): the event the context's thread records behind the copies issued so far.
+struct XferMark {
+    const kv_xfer::Ops *ops;
+    kv_xfer::context_t x;
+    kv_xfer::event_t event;
+    std::shared_future<void> recorded;
+
+    void wait_issued() {
+        recorded.get();
+        if (ops->copy_wait) // DSA copies are on no stream: only their ticket says they are done
+            ops->copy_wait(x);
+    }
+};
+
+std::shared_ptr<XferMark> Context::xfer_mark() {
+    auto ops = ops_;
+    auto x = xctx_;
+    kv_xfer::event_t event = ops->event_acquire();
+    return std::make_shared<XferMark>(
+        XferMark{ops, x, event, queue_->submit([=]() { ops->context_record_event(x, event); })});
+}
+
+void Context::xfer_mark_wait(const std::shared_ptr<XferMark> &mark) {
+    mark->wait_issued();
+    mark->ops->event_synchronize(mark->event);
+    mark->ops->event_release(mark->event);
+}
+
 void Context::xfer_after(Context &other) {
     PROFILE_SCOPE_FMT("xfer_after(%s<-%s)", name_.c_str(), other.name_.c_str());
     IAXL_CHECK(ops_ == other.ops_, "xfer_after: the contexts use different transfer backends");
-    auto ops = ops_;
     auto x = xctx_;
-    auto other_x = other.xctx_;
-    // other's thread records the event behind the transfers it has issued so far; the copies
-    // that run outside of its stream (DSA) are covered by other's ticket.
-    kv_xfer::event_t event = ops->event_acquire();
-    auto recorded = std::make_shared<std::future<void>>(
-        other.queue_->submit([=]() { ops->context_record_event(other_x, event); }));
-    queue_->submit([=]() {
+    queue_->submit([x, mark = other.xfer_mark()]() {
         PROFILE_SCOPE("wait_context");
-        recorded->get();
-        if (ops->copy_wait)
-            ops->copy_wait(other_x);
-        ops->context_work_wait_event(x, event);
-        ops->event_release(event);
+        // The host waits only for other's thread to have issued the copies; the stream waits for them.
+        mark->wait_issued();
+        mark->ops->context_work_wait_event(x, mark->event);
+        mark->ops->event_release(mark->event);
     });
 }
 

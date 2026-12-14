@@ -62,7 +62,7 @@ class TestTransferAfter(unittest.TestCase):
         saved = torch.zeros((num_blocks, block_bytes), dtype=torch.uint8, pin_memory=True)
         loaded = torch.full((num_blocks, block_bytes), 255, dtype=torch.uint8).pin_memory()
         # Every tensor is registered once as a pool of blocks along dim 0.
-        torch_ext.register_kv_pool_gpu("test.gpu", gpu, 0)
+        torch_ext.register_kv_pool_gpu("test.gpu", gpu)
         torch_ext.register_kv_pool_cpu("test.saved", saved)
         torch_ext.register_kv_pool_cpu("test.loaded", loaded)
         save, load = (
