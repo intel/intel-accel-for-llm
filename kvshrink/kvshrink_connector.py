@@ -3,6 +3,7 @@
 
 import logging
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -41,11 +42,6 @@ from iaxl.envs import envs as iaxl_envs
 from iaxl.utils.affinity import bind_cpu_affinity, bind_intel_accel
 
 from .async_load_config import load_async_load_layer_config_from_env
-from .vllm_patch import (
-    install_per_layer_patches,
-    patch_kimi_k3_mla_kv_transfer,
-    per_layer_hooked_classes,
-)
 
 setup_root_logger(show_pid_tid=False)
 logger = logging.getLogger(__name__)
@@ -103,6 +99,23 @@ class RequestMetadata:
             block_hashes,
             async_load_layers,
         )
+
+
+def per_layer_hooked_classes() -> frozenset[type]:
+    """Classes whose attention forward already carries the per-layer hook."""
+    from vllm.model_executor.layers.attention.attention import Attention
+    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+
+    classes = {Attention, MLAAttention}
+    for module_name, class_name in (
+        ("vllm.models.qwen4_exp.nvidia.qsa", "Qwen4ExpQSAAttention"),
+        ("vllm.models.kimi_k3.nvidia.mla", "MultiHeadLatentAttention"),
+    ):
+        module = sys.modules.get(module_name)
+        cls = getattr(module, class_name, None)
+        if cls is not None:
+            classes.add(cls)
+    return frozenset(classes)
 
 
 def _hookless_layer_names(
@@ -289,8 +302,6 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             )
         else:
             self.kvstore = None
-            # The model is loaded by now and CUDA graphs are captured after this.
-            patch_kimi_k3_mla_kv_transfer()
             if not iaxl_envs.IAXL_RDMA_ENABLE:  # compression/DSA run on the daemon node
                 self._bind_cpu_affinity()
                 self._bind_intel_accel()
@@ -619,10 +630,6 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         return views
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        # Model-side per-layer patches need the model classes, which exist by
-        # the time the worker registers its caches.
-        install_per_layer_patches()
-
         if not kv_caches:
             raise ValueError("kv_caches must not be empty")
 

@@ -76,23 +76,6 @@ def _patch_external_only_lookup() -> None:
     Scheduler.__init__ = scheduler_init
 
 
-def per_layer_hooked_classes() -> frozenset[type]:
-    """Classes whose attention forward already carries the per-layer hook."""
-    from vllm.model_executor.layers.attention.attention import Attention
-    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
-
-    classes = {Attention, MLAAttention}
-    for module_name, class_name in (
-        ("vllm.models.qwen4_exp.nvidia.qsa", "Qwen4ExpQSAAttention"),
-        ("vllm.models.kimi_k3.nvidia.mla", "MultiHeadLatentAttention"),
-    ):
-        module = sys.modules.get(module_name)
-        cls = getattr(module, class_name, None)
-        if cls is not None:
-            classes.add(cls)
-    return frozenset(classes)
-
-
 def _patch_qsa_per_layer() -> None:
     """Wrap Qwen4Exp QSA attention with the common per-layer decorator."""
     try:
@@ -140,8 +123,23 @@ def _patch_qsa_per_layer() -> None:
 
 
 def install_per_layer_patches() -> None:
-    """Call once the model is built; the worker connector does this."""
+    """Install model-specific hooks after the model has been built."""
     _patch_qsa_per_layer()
+    patch_kimi_k3_mla_kv_transfer()
+
+
+def _patch_model_load() -> None:
+    from vllm.v1.worker.gpu_worker import Worker as GPUWorker
+
+    orig_load_model = GPUWorker.load_model
+
+    def load_model(self, *args, **kwargs):
+        result = orig_load_model(self, *args, **kwargs)
+        if _uses_kvshrink(self.vllm_config):
+            install_per_layer_patches()
+        return result
+
+    GPUWorker.load_model = load_model
 
 
 def patch_kimi_k3_mla_kv_transfer() -> None:
@@ -155,6 +153,8 @@ def patch_kimi_k3_mla_kv_transfer() -> None:
     )
 
     attention_class = mla_module.MultiHeadLatentAttention
+    if getattr(attention_class, "_iaxl_kimi_patched", False):
+        return
     # eager_break_during_capture keeps the undecorated function in __wrapped__.
     raw_attention = getattr(
         attention_class._attention,
@@ -175,14 +175,16 @@ def patch_kimi_k3_mla_kv_transfer() -> None:
 
     # The hook sits inside the eager break so CUDA graph replay still runs it.
     attention_class._attention = eager_break_during_capture(_attention)
+    attention_class._iaxl_kimi_patched = True
     logger.info("Kimi-K3 MLA KV transfer hook registered")
 
 
 def register() -> None:
     from vllm.model_executor.models.config import MambaModelConfig
 
-    if getattr(MambaModelConfig, "_kvshrink_external_only_patched", False):
+    if getattr(MambaModelConfig, "_kvshrink_patches_installed", False):
         return
     _patch_hybrid_external_only()
     _patch_external_only_lookup()
-    MambaModelConfig._kvshrink_external_only_patched = True
+    _patch_model_load()
+    MambaModelConfig._kvshrink_patches_installed = True
