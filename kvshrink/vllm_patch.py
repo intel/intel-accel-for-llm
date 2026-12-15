@@ -117,95 +117,72 @@ def _patch_force_external() -> None:
     )
 
 
-def declare_builtin_attention_hooks() -> None:
-    """Declare vLLM's own attention layers as already carrying a per-layer hook.
+def per_layer_hooked_classes() -> frozenset[type]:
+    """Classes whose attention forward already carries the per-layer hook."""
+    from vllm.model_executor.layers.attention.attention import Attention
+    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 
-    ``Attention`` and ``MLAAttention`` bracket their cache writes with
-    ``unified(_mla)_attention_with_output``, so a model that registers one of them
-    directly needs no patch from us. Declaring them keeps the connector's rule the
-    same for every layer: hooked means declared, never inferred from the code.
-    """
-    try:
-        from vllm.model_executor.layers.attention.attention import Attention
-        from vllm.model_executor.layers.attention.mla_attention import MLAAttention
-    except Exception:  # vLLM too old for these modules
-        return
-    for cls in (Attention, MLAAttention):
-        declare_hooked_class(cls)
+    classes = {Attention, MLAAttention}
+    for module_name, class_name in (
+        ("vllm.models.qwen4_exp.nvidia.qsa", "Qwen4ExpQSAAttention"),
+        ("vllm.models.kimi_k3.nvidia.mla", "MultiHeadLatentAttention"),
+    ):
+        module = sys.modules.get(module_name)
+        cls = getattr(module, class_name, None)
+        if cls is not None:
+            classes.add(cls)
+    return frozenset(classes)
 
 
 def _patch_qsa_per_layer() -> None:
-    """Wrap Qwen4Exp QSA attention with per-layer load/save hooks."""
+    """Wrap Qwen4Exp QSA attention with the common per-layer decorator."""
     try:
         from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-        from vllm.distributed.kv_transfer import (
-            get_kv_transfer_group,
-            has_kv_transfer_group,
+        from vllm.model_executor.layers.attention.kv_transfer_utils import (
+            maybe_transfer_kv_layer,
         )
-        from vllm.model_executor.layers.attention.attention import (
-            get_attention_context,
-        )
-    except Exception:  # vLLM too old for these helpers
+    except ImportError:
         return
 
-    # qsa.py and model.py import each other, so importing the submodule before
-    # the model exists raises. Once the model is built it is already cached.
     module = sys.modules.get("vllm.models.qwen4_exp.nvidia.qsa")
     if module is None:
         try:
             from vllm.models.qwen4_exp.nvidia import qsa as module  # type: ignore[no-redef]
-        except Exception:  # not this model, or not imported yet
+        except ImportError:
             return
 
     cls = getattr(module, "Qwen4ExpQSAAttention", None)
-    if cls is None:
+    if cls is None or getattr(cls, "_iaxl_qsa_patched", False):
         return
-    original = cls._run_qsa
-    if getattr(original, "_iaxl_per_layer", False):
-        return
+    raw_qsa = getattr(cls._run_qsa, "__wrapped__", cls._run_qsa)
 
-    @eager_break_during_capture  # outermost: wait/save run in the eager segment
+    @maybe_transfer_kv_layer
+    def qsa_with_kv_transfer(
+        layer, projected_qk, positions, query, key, value, output,
+        output_gate, qkv, layer_name
+    ) -> None:
+        raw_qsa(
+            layer, projected_qk, positions, query, key, value, output,
+            output_gate, qkv
+        )
+
     def _run_qsa(self, projected_qk, positions, query, key, value, output,
                  output_gate, qkv):
-        if not has_kv_transfer_group():
-            return original(self, projected_qk, positions, query, key, value,
-                            output, output_gate, qkv)
-        connector = get_kv_transfer_group()
-        if not connector.has_connector_metadata():
-            return original(self, projected_qk, positions, query, key, value,
-                            output, output_gate, qkv)
-        layer_name = self.layer_name
-        attn_metadata, _, kv_cache, _ = get_attention_context(layer_name)
-        if attn_metadata is None:
-            return original(self, projected_qk, positions, query, key, value,
-                            output, output_gate, qkv)
-        connector.wait_for_layer_load(layer_name)
-        result = original(self, projected_qk, positions, query, key, value,
-                          output, output_gate, qkv)
-        connector.save_kv_layer(layer_name, kv_cache, attn_metadata)
-        return result
+        qsa_with_kv_transfer(
+            self, projected_qk, positions, query, key, value, output,
+            output_gate, qkv, self.layer_name
+        )
 
-    _run_qsa._iaxl_per_layer = True
-    cls._run_qsa = _run_qsa
+    cls._run_qsa = eager_break_during_capture(_run_qsa)
+    cls._iaxl_qsa_patched = True
     # This bracket moves only the main attention cache. The compressed indexer
     # cache uses the connector's hookless load/save fallback.
-    declare_hooked_class(cls)
     logger.info("QSA per-layer KV transfer patch installed")
 
 
 def install_per_layer_patches() -> None:
     """Call once the model is built; the worker connector does this."""
-    declare_builtin_attention_hooks()
     _patch_qsa_per_layer()
-
-
-def declare_hooked_class(module_class: type) -> None:
-    """Mark a class whose forward a patch wired to the per-layer hook.
-
-    The mark lives on the class, so the connector sees it even if the patch
-    module was imported twice (plugin entry point and package import).
-    """
-    module_class._iaxl_per_layer = True
 
 
 def patch_kimi_k3_mla_kv_transfer() -> None:
@@ -239,7 +216,6 @@ def patch_kimi_k3_mla_kv_transfer() -> None:
 
     # The hook sits inside the eager break so CUDA graph replay still runs it.
     attention_class._attention = eager_break_during_capture(_attention)
-    declare_hooked_class(attention_class)
     logger.info("Kimi-K3 MLA KV transfer hook registered")
 
 

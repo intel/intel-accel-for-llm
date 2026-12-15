@@ -41,7 +41,11 @@ from iaxl.envs import envs as iaxl_envs
 from iaxl.utils.affinity import bind_cpu_affinity, bind_intel_accel
 
 from .async_load_config import load_async_load_layer_config_from_env
-from .vllm_patch import install_per_layer_patches, patch_kimi_k3_mla_kv_transfer
+from .vllm_patch import (
+    install_per_layer_patches,
+    patch_kimi_k3_mla_kv_transfer,
+    per_layer_hooked_classes,
+)
 
 setup_root_logger(show_pid_tid=False)
 logger = logging.getLogger(__name__)
@@ -53,23 +57,12 @@ LOAD_PRIORITY_P0 = 0
 LOAD_PRIORITY_P1 = 1
 LOAD_PRIORITY_P2 = 2
 
-_SYNC_ALLOWED_ARCHITECTURES = frozenset({
-    "DeepseekV3ForCausalLM",
-    "LlamaForCausalLM",
-    "MiniMaxM2ForCausalLM",
-    "Qwen2ForCausalLM",
-    "Qwen3ForCausalLM",
-    "Qwen3MoeForCausalLM",
-})
-
-
 @dataclass
 class ReqMeta:
     # One block table per KV cache group, aligned with block_hashes; 0 marks
     # a block that is not transferred for that group.
     block_ids: tuple[list[int], ...] = ()
     block_hashes: list[str] = field(default_factory=list)
-    is_async: bool = False
     async_load_layers: int = -1
 
     def for_group(self, group_idx: int) -> tuple[list[int], list[str]]:
@@ -91,7 +84,6 @@ class ReqState:
     block_hashes: list[str] = field(default_factory=list)
     # Worker-side block tables per group, mirrored from the scheduler output.
     block_ids: list[list[int]] = field(default_factory=list)
-    is_async: bool = False
     async_load_layers: int = -1
 
 
@@ -104,13 +96,11 @@ class RequestMetadata:
         req_id: ReqId,
         block_ids: tuple[list[int], ...],
         block_hashes: list[str],
-        is_async: bool = False,
         async_load_layers: int = -1,
     ) -> None:
         self.requests[req_id] = ReqMeta(
             block_ids,
             block_hashes,
-            is_async,
             async_load_layers,
         )
 
@@ -118,22 +108,16 @@ class RequestMetadata:
 def _hookless_layer_names(
     vllm_config: VllmConfig, kv_caches: dict[str, torch.Tensor]
 ) -> set[str]:
-    """Return cache names without a declared per-layer attention hook.
-
-    A layer counts as hooked only if its class was declared so, either by a patch
-    here or by ``declare_builtin_attention_hooks`` for vLLM's own attention. There
-    is no inference from the layer's code: an unsupported layer is reported as
-    hookless instead of being guessed at.
-    """
+    """Return cache names whose class is not in the per-layer hook allowlist."""
     from vllm.config.vllm import get_layers_from_vllm_config
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 
     layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+    hooked_classes = per_layer_hooked_classes()
     return {
         name
         for name in kv_caches
-        if name not in layers
-        or not getattr(type(layers[name]), "_iaxl_per_layer", False)
+        if name not in layers or type(layers[name]) not in hooked_classes
     }
 
 
@@ -193,9 +177,6 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 label="mamba" if is_mamba else None,
             )
         self.has_mamba = any(group.is_mamba for group in self.groups.values())
-        self.sync_allowed = not _SYNC_ALLOWED_ARCHITECTURES.isdisjoint(
-            vllm_config.model_config.architectures
-        ) and not kv_cache_config.needs_kv_cache_zeroing
         if self.has_mamba and vllm_config.cache_config.mamba_cache_mode != "align":
             raise ValueError(
                 "KVShrinkConnector on hybrid models requires "
@@ -210,11 +191,10 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         self.block_size = block_sizes.pop()
         logger.info(
             "KVShrinkConnector(%s): block_size=%d, has_mamba=%s, "
-            "sync_allowed=%s, mamba_cache_mode=%r, prefix caching=%s",
+            "mamba_cache_mode=%r, prefix caching=%s",
             role.name,
             self.block_size,
             self.has_mamba,
-            self.sync_allowed,
             vllm_config.cache_config.mamba_cache_mode,
             vllm_config.cache_config.enable_prefix_caching,
         )
@@ -248,7 +228,6 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         self._req_states: dict[ReqId, ReqState] = {}
         self._reqs_to_load = RequestMetadata()
         self._reqs_to_save = RequestMetadata()
-        self._current_get_tasks: Optional[dict[str, Any]] = None
         self._current_put_tasks: dict[ReqId, list[dict[str, Any]]] = {}
         self._deferred_finished_req_ids: set[ReqId] = set()
         self._last_layer_name: Optional[str] = None
@@ -421,18 +400,11 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         matched_tokens = matched_blocks * self.block_size
         num_new_tokens = max(0, matched_tokens - num_computed_tokens)
 
-        # Decide sync vs async for this request. The load can only be async when
-        # there are external tokens to load and async is enabled. Concurrency is
-        # approximated by the number of in-flight requests (this one included).
+        # Concurrency is approximated by the number of in-flight requests.
         selected_layers = self._async_load_layer_config.select(
             len(self._req_states)
         )
-        # Only proven attention-only models may load synchronously. All other
-        # models default to async so hookless caches never block a sync forward.
-        use_async = num_new_tokens > 0 and (
-            selected_layers != 0 or not self.sync_allowed
-        )
-        state.is_async = use_async
+        use_async = num_new_tokens > 0
         if use_async:
             state.async_load_layers = selected_layers
 
@@ -479,7 +451,6 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             request.request_id,
             tuple(all_ids),
             state.block_hashes[load_start:load_end],
-            is_async=state.is_async,
             async_load_layers=state.async_load_layers,
         )
 
@@ -748,44 +719,12 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         if not isinstance(metadata, KVShrinkConnectorMetadata):
             raise TypeError("Unexpected connector metadata")
 
-        sync_reqs: list[tuple[ReqId, ReqMeta]] = []
-        async_reqs: list[tuple[ReqId, ReqMeta]] = []
         for req_id, request in metadata.reqs_to_load.requests.items():
             assert all(
                 len(ids) == len(request.block_hashes)
                 for group_id, ids in enumerate(request.block_ids)
                 if group_id in self.groups
             ), req_id
-            if request.is_async:
-                async_reqs.append((req_id, request))
-            else:
-                # Hybrid loads are always async: vLLM still zeroes the blocks
-                # of a synchronous load on the compute stream.
-                sync_reqs.append((req_id, request))
-
-        # Submit synchronous (blocking) loads first, batched per group so
-        # multiple sync requests do not overwrite each other's layer tasks.
-        sync_batches: dict[int, tuple[list[int], list[str]]] = {}
-        for _, request in sync_reqs:
-            for group_id, group in self.groups.items():
-                if not group.layer_names:
-                    continue
-                block_ids, block_hashes = request.for_group(group_id)
-                batch = sync_batches.setdefault(group_id, ([], []))
-                batch[0].extend(block_ids)
-                batch[1].extend(block_hashes)
-
-        self._current_get_tasks = None
-        for group_id, (block_ids, block_hashes) in sync_batches.items():
-            tasks = self._store().get(
-                block_indices=block_ids,
-                block_hashs=block_hashes,
-                layer_names=[self._layer_key[ln] for ln in self.groups[group_id].layer_names],
-                label=self.groups[group_id].label,
-            )
-            if self._current_get_tasks is None:
-                self._current_get_tasks = {}
-            self._current_get_tasks.update(tasks)
 
         # Wait only on promoted requests scheduled in this forward; a no-forward batch waits on none.
         if forward_context.attn_metadata is not None:
@@ -810,19 +749,19 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 if load_bundle_id is not None:
                     raise_load_bundle_ids.append(load_bundle_id)
             if raise_load_bundle_ids:
-                # Before the async gets below; sorting P0 by layer interleaves these with the sync batch.
+                # Finish the remaining layers needed by the scheduled forward first.
                 self._store().set_bundles_priority(raise_load_bundle_ids, LOAD_PRIORITY_P0)
                 self._store().sort_priority_level(LOAD_PRIORITY_P0)
 
         # Submit asynchronous loads per request; they are polled across
         # scheduler steps in get_finished().
-        for req_id, request in async_reqs:
+        for req_id, request in metadata.reqs_to_load.requests.items():
             # First N layers at P1 overtake waiting remaining layers, which stay at P2 until raised.
             # Layers without a per-layer hook must be loaded before the
             # forward; they lead the order, so the count has to cover them.
             prefetch_layers = request.async_load_layers
             if prefetch_layers >= 0:
-                prefetch_layers = max(prefetch_layers, self.num_hookless_layers)
+                prefetch_layers += self.num_hookless_layers
             priorities: dict[str, int] = {}
             has_remaining_layers = False
             for layer_index, layer_name in enumerate(self._layer_names):
@@ -854,23 +793,13 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 self._load_bundle_ids[req_id] = load_bundle_id
 
     def wait_for_layer_load(self, layer_name: str) -> None:
-        if not self._current_get_tasks and not self._active_promoted_tasks:
+        if not self._active_promoted_tasks:
             return
         # Draft (MTP) layers are not registered.
         if layer_name not in self._layer_key:
             return
 
         layer_keys = [self._layer_key[layer_name]]
-        # Wait for the synchronous (batched) loads for this layer.
-        if self._current_get_tasks:
-            success = self._store().get_wait(
-                get_results=self._current_get_tasks,
-                layer_names=layer_keys,
-            )
-            if not success:
-                raise RuntimeError(
-                    f"Failed to load KV cache for layer {layer_name}"
-                )
 
         # Wait for the remaining layers of early-promoted async loads. Their
         # first N layers were already finalized in get_finished(); waiting on an
@@ -886,7 +815,6 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 )
 
         if layer_name == self._last_layer_name:
-            self._current_get_tasks = None
             self._active_promoted_tasks = {}
 
     def save_kv_layer(
@@ -947,19 +875,19 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         finished_recving: set[str] = set()
         for req_id in list(self._pending_load_tasks.keys()):
             tasks = self._pending_load_tasks[req_id]
-            async_load_layers = self._pending_load_layers[req_id]
-            if async_load_layers == -1:
+            prefetch_layers = self._pending_load_layers[req_id]
+            if prefetch_layers == -1:
                 # Require all layers before marking the load finished.
                 if self._store().get_wait(get_results=tasks, wait=False):
                     del self._pending_load_tasks[req_id]
                     del self._pending_load_layers[req_id]
                     finished_recving.add(req_id)
             else:
-                # Early promote once the first N layers are loaded; the remaining
-                # layers are waited on-demand in wait_for_layer_load().
+                # Include both the hookless prefix and the N hooked layers.
+                # Remaining layers are waited on-demand in wait_for_layer_load().
                 first_n_layers = [
                     self._layer_key[name]
-                    for name in self._layer_names[:async_load_layers]
+                    for name in self._layer_names[:prefetch_layers]
                 ]
                 if self._store().get_wait(
                     get_results=tasks, layer_names=first_n_layers, wait=False
