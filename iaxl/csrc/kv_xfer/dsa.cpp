@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,7 @@ extern "C" {
 extern "C" int64_t dsa_memcpy_batch_async(void *const dest[], const void *const src[],
                                           const size_t n[], size_t count);
 extern "C" int dsa_memcpy_batch_wait(uint64_t ticket);
+extern "C" int dsa_memcpy_batch_query(uint64_t ticket);
 
 namespace kv_xfer {
 
@@ -28,6 +30,9 @@ using kv_pool::PoolDevice;
 
 // Serialises batch submission and mapping release; dsa_memcpy_batch_wait() needs no lock.
 static std::mutex dsa_context_mutex;
+// Latest ticket issued per direction, written under dsa_context_mutex (hence monotonic).
+static std::atomic<uint64_t> dsa_last_h2d_ticket{0};
+static std::atomic<uint64_t> dsa_last_d2h_ticket{0};
 
 // One GDRCopy mapping per underlying storage: packed layer views share the same allocation.
 struct DsaRegion {
@@ -134,6 +139,7 @@ bool dsa_copy_chunks_batch(char *gpu_bar_base, int64_t chunk_stride, int64_t pag
     // Tickets are monotonic, so remembering the latest one is enough to cover every batch
     // this context has issued.
     ticket = static_cast<uint64_t>(t);
+    (is_h2d ? dsa_last_h2d_ticket : dsa_last_d2h_ticket).store(ticket, std::memory_order_release);
     return true;
 }
 
@@ -141,6 +147,18 @@ void dsa_wait_ticket(uint64_t ticket) {
     if (!envs.IAXL_DSA_GD_ENABLE || ticket == 0)
         return;
     IAXL_CHECK(dsa_memcpy_batch_wait(ticket) == 0, "dsa_wait_ticket: DSA batch failed");
+}
+
+bool dsa_ticket_done(uint64_t ticket) {
+    if (!envs.IAXL_DSA_GD_ENABLE || ticket == 0)
+        return true;
+    const int pending = dsa_memcpy_batch_query(ticket);
+    IAXL_CHECK(pending >= 0, "dsa_ticket_done: DSA batch failed");
+    return pending == 0;
+}
+
+uint64_t dsa_last_ticket(bool is_h2d) {
+    return (is_h2d ? dsa_last_h2d_ticket : dsa_last_d2h_ticket).load(std::memory_order_acquire);
 }
 
 } // namespace kv_xfer

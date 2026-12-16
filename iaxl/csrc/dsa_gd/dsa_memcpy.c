@@ -67,6 +67,7 @@ int dsa_memcpy_batch(void *const dest[], const void *const src[], const size_t n
 int64_t dsa_memcpy_batch_async(void *const dest[], const void *const src[], const size_t n[],
                                size_t count);
 int dsa_memcpy_batch_wait(uint64_t ticket);
+int dsa_memcpy_batch_query(uint64_t ticket);
 #define DSA_TICKET_ALL UINT64_MAX
 #ifdef __cplusplus
 }
@@ -666,6 +667,23 @@ int64_t dsa_memcpy_batch_async(void *const dest[], const void *const src[], cons
     }
 
     return (int64_t)ticket;
+}
+
+/* Non-blocking form of dsa_memcpy_batch_wait(): 0 once every batch up to `ticket` has
+ * completed, 1 while one is still in flight, -1 if one of them failed. */
+int dsa_memcpy_batch_query(uint64_t ticket) {
+    volatile uint8_t *status;
+    int failed;
+
+    if (!g_num_wq)
+        return 0;
+    pthread_mutex_lock(&g_async_mutex);
+    status = dsa_find_pending(ticket);
+    failed = g_first_failed && g_first_failed <= ticket;
+    pthread_mutex_unlock(&g_async_mutex);
+    if (failed)
+        return -1;
+    return status ? 1 : 0;
 }
 
 int dsa_memcpy_batch_wait(uint64_t ticket) {

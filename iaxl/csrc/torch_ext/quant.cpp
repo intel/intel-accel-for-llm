@@ -38,7 +38,7 @@ void Context::quant_chunks(const std::vector<int64_t> &ids, uintptr_t event) {
     quant_last_ = omp_queue().submit(
         [=, ids = ids, saved = xfer_mark()]() {
             PROFILE_SCOPE_FMT("encode(%s,n=%zu)", self->name_.c_str(), ids.size());
-            xfer_mark_wait(saved);
+            saved->wait();
             if (event)
                 ops->event_synchronize(reinterpret_cast<kv_xfer::event_t>(event));
             const kv_pool::KVPool &src = self->cpu_pool_, &dst = *self->quant_pool_;

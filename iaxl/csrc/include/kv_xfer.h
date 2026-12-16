@@ -21,6 +21,8 @@ event_t event_create();
 void event_destroy(event_t event);
 
 void event_synchronize(event_t event);
+// Non-blocking: has `event` (already recorded) completed?
+bool event_query(event_t event);
 // The work submitted to `stream` from now on starts once `event` (already recorded) is done.
 void stream_wait_event(stream_t stream, event_t event);
 
@@ -58,6 +60,11 @@ bool dsa_copy_chunks_batch(char *gpu_bar_base, int64_t chunk_stride, int64_t pag
                            const std::vector<char *> &cpu_ptrs, uint64_t &ticket);
 // Blocks until every batch up to and including `ticket` has completed.
 void dsa_wait_ticket(uint64_t ticket);
+// Non-blocking: has every batch up to and including `ticket` completed? (0: nothing to wait for)
+bool dsa_ticket_done(uint64_t ticket);
+// The latest ticket issued in one direction, 0 if none. Read on the direction's transfer thread
+// it covers every batch that thread issued before (tickets are monotonic).
+uint64_t dsa_last_ticket(bool is_h2d);
 // Ops::copy_wait for the GPU backend: waits for the context's own ticket only.
 void dsa_copy_wait(context_t ctx);
 #endif
@@ -68,6 +75,7 @@ struct Ops {
     event_t (*event_acquire)();
     void (*event_release)(event_t);
     void (*event_synchronize)(event_t);
+    bool (*event_query)(event_t);
     void (*stream_wait_event)(stream_t, event_t);
     void (*context_destroy)(context_t);
     unsigned long long (*context_stream_id)(context_t);
@@ -86,7 +94,7 @@ struct Ops {
 
 inline const Ops &gpu_ops() {
     static const Ops ops{event_acquire,         event_release,          event_synchronize,
-                         stream_wait_event,     context_destroy,        context_stream_id,
+                         event_query,           stream_wait_event,      context_destroy,        context_stream_id,
                          context_same_stream,   copy_chunk,             copy_chunks_batch,
                          context_record_event,  context_work_wait_event, context_cur_wait_event,
                          context_work_wait_cur, context_sync_cur,

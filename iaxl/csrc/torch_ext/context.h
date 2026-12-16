@@ -35,6 +35,32 @@ inline TaskQueue &omp_queue();
 
 struct XferMark; // xfer.cpp, see Context::xfer_mark()
 
+// A point in a context's transfer sequence (Context::xfer_mark()): the event its thread records
+// behind the copies issued so far and, with DSA, the direction's latest ticket at that moment
+// (an immutable snapshot: later copies do not move it). Any number may be outstanding; the
+// event goes back to the pool with the mark.
+struct XferMark {
+    const kv_xfer::Ops *ops = nullptr;
+    kv_xfer::event_t event = nullptr;
+    bool h2d = false;
+    uint64_t ticket = 0;              // written by the transfer thread before `recorded` is set
+    std::shared_future<void> recorded; // the record task
+
+    ~XferMark() {
+        if (ops)
+            ops->event_release(event);
+    }
+    // Host-side: the thread has recorded the event and the DSA copies before it are done.
+    void wait_issued();
+    // Non-blocking: every copy before the mark has completed on every engine.
+    bool done();
+    // The work submitted to `stream` from now on starts once the copies before the mark are
+    // done; the host waits only for the record (and, with DSA, for the copies themselves).
+    void stream_wait(kv_xfer::stream_t stream);
+    // Blocks the caller until the copies before the mark are done.
+    void wait();
+};
+
 class Context {
   public:
     // pool_name: the registered GPU / Remote / CPU-in-place KV pool (= tensor_key);
@@ -87,16 +113,15 @@ class Context {
     void xfer_wait_cur_stream(bool sync_cur_stream = false);
     void xfer_wait_stream(kv_xfer::event_t wait_event);
     bool xfer_wait_stream(pybind11::object cur_stream);
-    // A point in this context's transfer sequence; the host does not wait. xfer_mark_wait()
-    // then blocks its caller, on any thread, until every copy submitted to this context before
-    // the mark is done, whichever engine runs them (CUDA / XPU events; DSA via the context's
-    // ticket). Not xfer_finish() / xfer_wait(): those are the engine thread's one-shot pair
-    // over the context's single future and event, unlocked fields that xfer_wait() requires
-    // valid and then consumes, so they belong to one thread and one waiter. A mark owns its
-    // event and future: any number may be outstanding and the context is untouched. Each mark
-    // is waited for exactly once (that releases its event).
+    // A point in this context's transfer sequence; the host does not wait. The mark's
+    // done() / stream_wait() / wait() (XferMark) then tell whether, or make a stream or the
+    // caller wait until, every copy submitted to this context's queue before the mark is
+    // done, whichever engine runs them (CUDA / XPU events; DSA via a ticket snapshot). Not
+    // xfer_finish() / xfer_wait(): those are the engine thread's one-shot pair over the
+    // context's single future and event, unlocked fields that xfer_wait() requires valid and
+    // then consumes, so they belong to one thread and one waiter. A mark owns its event: any
+    // number may be outstanding and the context is untouched.
     std::shared_ptr<XferMark> xfer_mark();
-    static void xfer_mark_wait(const std::shared_ptr<XferMark> &mark);
     // The transfers submitted to this context from now on start once the transfers submitted
     // to `other` so far are complete, whichever threads and engines run them. Lets a load into
     // GPU blocks follow a save of them (H2D and D2H run on separate threads and overlap).

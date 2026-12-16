@@ -26,6 +26,8 @@ void event_destroy(event_t) {}
 
 void event_synchronize(event_t) {}
 
+bool event_query(event_t) { return true; }
+
 void stream_wait_event(stream_t, event_t) {}
 
 stream_t extract_stream(pybind11::object stream) {

@@ -118,32 +118,52 @@ bool Context::xfer_wait_stream(pybind11::object cur_stream) {
     return false;
 }
 
-// Context::xfer_mark(): the event the context's thread records behind the copies issued so far.
-struct XferMark {
-    const kv_xfer::Ops *ops;
-    kv_xfer::context_t x;
-    kv_xfer::event_t event;
-    std::shared_future<void> recorded;
+// XferMark: the event the context's thread records behind the copies issued so far, and the
+// direction's DSA ticket at that moment (the thread issues in FIFO order, so the snapshot
+// covers every DSA batch it submitted before, from any context of that direction).
+#if defined(CUDA_SUPPORT) && defined(DSA_SUPPORT)
+static uint64_t mark_ticket(bool h2d) { return kv_xfer::dsa_last_ticket(h2d); }
+static bool mark_ticket_done(uint64_t ticket) { return kv_xfer::dsa_ticket_done(ticket); }
+static void mark_ticket_wait(uint64_t ticket) { kv_xfer::dsa_wait_ticket(ticket); }
+#else
+static uint64_t mark_ticket(bool) { return 0; }
+static bool mark_ticket_done(uint64_t) { return true; }
+static void mark_ticket_wait(uint64_t) {}
+#endif
 
-    void wait_issued() {
-        recorded.get();
-        if (ops->copy_wait) // DSA copies are on no stream: only their ticket says they are done
-            ops->copy_wait(x);
-    }
-};
-
-std::shared_ptr<XferMark> Context::xfer_mark() {
-    auto ops = ops_;
-    auto x = xctx_;
-    kv_xfer::event_t event = ops->event_acquire();
-    return std::make_shared<XferMark>(
-        XferMark{ops, x, event, queue_->submit([=]() { ops->context_record_event(x, event); })});
+void XferMark::wait_issued() {
+    recorded.get();
+    mark_ticket_wait(ticket); // DSA copies are on no stream: only their ticket says they are done
 }
 
-void Context::xfer_mark_wait(const std::shared_ptr<XferMark> &mark) {
-    mark->wait_issued();
-    mark->ops->event_synchronize(mark->event);
-    mark->ops->event_release(mark->event);
+bool XferMark::done() {
+    if (recorded.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return false;
+    return ops->event_query(event) && mark_ticket_done(ticket);
+}
+
+void XferMark::stream_wait(kv_xfer::stream_t stream) {
+    wait_issued();
+    ops->stream_wait_event(stream, event);
+}
+
+void XferMark::wait() {
+    wait_issued();
+    ops->event_synchronize(event);
+}
+
+std::shared_ptr<XferMark> Context::xfer_mark() {
+    auto mark = std::make_shared<XferMark>();
+    mark->ops = ops_;
+    mark->event = ops_->event_acquire();
+    mark->h2d = (direction_ == GpuTransferDirection::H2D);
+    auto x = xctx_;
+    // The task keeps the mark alive until it ran; the future is set after the ticket snapshot.
+    mark->recorded = queue_->submit([x, mark]() {
+        mark->ops->context_record_event(x, mark->event);
+        mark->ticket = mark_ticket(mark->h2d);
+    });
+    return mark;
 }
 
 void Context::xfer_after(Context &other) {
@@ -155,7 +175,6 @@ void Context::xfer_after(Context &other) {
         // The host waits only for other's thread to have issued the copies; the stream waits for them.
         mark->wait_issued();
         mark->ops->context_work_wait_event(x, mark->event);
-        mark->ops->event_release(mark->event);
     });
 }
 

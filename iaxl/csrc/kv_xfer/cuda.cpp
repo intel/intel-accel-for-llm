@@ -169,6 +169,14 @@ void event_destroy(event_t event) { gpu_event_destroy(static_cast<GpuEvent_t>(ev
 
 void event_synchronize(event_t event) { gpu_event_synchronize(static_cast<GpuEvent_t>(event)); }
 
+bool event_query(event_t event) {
+    cudaError_t err = cudaEventQuery(static_cast<GpuEvent_t>(event));
+    if (err == cudaErrorNotReady)
+        return false;
+    GPU_CHECK(err);
+    return true;
+}
+
 void stream_wait_event(stream_t stream, event_t event) {
     gpu_stream_wait_event(static_cast<GpuStream_t>(stream), static_cast<GpuEvent_t>(event));
 }

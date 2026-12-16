@@ -127,6 +127,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         },
         py::arg("name"), py::arg("block"));
 
+    py::class_<XferMark, std::shared_ptr<XferMark>>(m, "XferMark")
+        .def("done", &XferMark::done,
+             "Non-blocking: have the transfers before the mark completed on every engine?",
+             py::call_guard<py::gil_scoped_release>())
+        .def(
+            "stream_wait",
+            [](XferMark &mark, py::object stream) {
+                kv_xfer::stream_t s = kv_xfer::extract_stream(stream);
+                py::gil_scoped_release release;
+                mark.stream_wait(s);
+            },
+            "The work submitted to `stream` from now on starts once the transfers before the\n"
+            "mark are done; the host waits for the transfer thread to record the mark (and, with\n"
+            "DSA, for the copies)",
+            py::arg("stream"))
+        .def("wait", &XferMark::wait, "Block until the transfers before the mark are done",
+             py::call_guard<py::gil_scoped_release>());
+
     py::class_<Context>(m, "Context")
         .def_static(
             "create",
@@ -160,6 +178,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              "The transfers submitted to this context from now on start once the transfers\n"
              "submitted to `other` so far are complete, whichever engines run them (async)",
              py::arg("other"), py::call_guard<py::gil_scoped_release>())
+        .def("xfer_mark", &Context::xfer_mark,
+             "A mark behind the transfers submitted to this context's queue so far (XferMark:\n"
+             "done / stream_wait / wait); the host does not wait",
+             py::call_guard<py::gil_scoped_release>())
         .def("stream_wait_xfer", &Context::stream_wait_xfer,
              "The work submitted to `stream` from now on starts once the transfers submitted so\n"
              "far (xfer_finish called) are complete, whichever engine runs them; the host only\n"
