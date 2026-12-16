@@ -58,7 +58,7 @@ class SliceCopier:
         self._index, self._cpu_index = index, cpu_index
         self._gpu_name = f"slice.gpu.{gpu.data_ptr():#x}"
         self._cpu_name = f"slice.cpu.{cpu.data_ptr():#x}"
-        _iqt.register_kv_pool_gpu(self._gpu_name, gpu, dim)
+        _iqt.register_kv_pool_gpu(self._gpu_name, gpu)
         _iqt.register_kv_pool_cpu(self._cpu_name, cpu)
         self._work_stream = torch.cuda.Stream(device=gpu.device)
         backend = "dsa" if envs.IAXL_DSA_GD_ENABLE else "cuda"
