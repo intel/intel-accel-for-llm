@@ -94,7 +94,7 @@ def _patch_qsa_per_layer() -> None:
             return
 
     cls = getattr(module, "Qwen4ExpQSAAttention", None)
-    if cls is None or getattr(cls, "_iaxl_qsa_patched", False):
+    if cls is None:
         return
     raw_qsa = getattr(cls._run_qsa, "__wrapped__", cls._run_qsa)
 
@@ -116,7 +116,6 @@ def _patch_qsa_per_layer() -> None:
         )
 
     cls._run_qsa = eager_break_during_capture(_run_qsa)
-    cls._iaxl_qsa_patched = True
     # This bracket moves only the main attention cache. The compressed indexer
     # cache uses the connector's hookless load/save fallback.
     logger.info("QSA per-layer KV transfer patch installed")
@@ -153,8 +152,6 @@ def patch_kimi_k3_mla_kv_transfer() -> None:
     )
 
     attention_class = mla_module.MultiHeadLatentAttention
-    if getattr(attention_class, "_iaxl_kimi_patched", False):
-        return
     # eager_break_during_capture keeps the undecorated function in __wrapped__.
     raw_attention = getattr(
         attention_class._attention,
@@ -175,16 +172,10 @@ def patch_kimi_k3_mla_kv_transfer() -> None:
 
     # The hook sits inside the eager break so CUDA graph replay still runs it.
     attention_class._attention = eager_break_during_capture(_attention)
-    attention_class._iaxl_kimi_patched = True
     logger.info("Kimi-K3 MLA KV transfer hook registered")
 
 
 def register() -> None:
-    from vllm.model_executor.models.config import MambaModelConfig
-
-    if getattr(MambaModelConfig, "_kvshrink_patches_installed", False):
-        return
     _patch_hybrid_external_only()
     _patch_external_only_lookup()
     _patch_model_load()
-    MambaModelConfig._kvshrink_patches_installed = True
