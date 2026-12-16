@@ -192,6 +192,10 @@ class KVStoreLocal:
                         s._evict_enabled = enable
                         s._evict_cond.wait_for(lambda: not s._evicting)  # off: in-flight eviction done
                     logger.info("DDR pool auto evict %s", "on" if enable else "off")
+                if "count" in body:
+                    count = max(0, int(body["count"]))
+                    evicted = s.evict_lru(count, min_count=count) if count > 0 else 0
+                    return {"auto_evict": s._evict_enabled, "evicted": evicted}
                 return {"auto_evict": s._evict_enabled}
 
             self._controller.post_routes["/v1/cache/evict"] = set_auto_evict
@@ -202,7 +206,7 @@ class KVStoreLocal:
 
     def put(
         self,
-        block_indices: List[int],
+        block_indices: Union[List[int], Dict[str, List[int]]],
         block_hashs: List[str],
         layer_names: Optional[List[str]] = None,
         description: str = "",
@@ -261,7 +265,7 @@ class KVStoreLocal:
 
     def get(
         self,
-        block_indices: List[int],
+        block_indices: Union[List[int], Dict[str, List[int]]],
         block_hashs: List[str],
         layer_names: Optional[List[str]] = None,
         description: str = "",

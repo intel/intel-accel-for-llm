@@ -53,6 +53,20 @@ struct Reg {
     int refs = 0;
 };
 
+// Shared remote descriptor list: in host-staging mode every layer of one page geometry addresses
+// the same client StagingPool, so build one nixlDlistH per unique remote geometry and refcount it.
+struct SharedRemoteDlist {
+    std::string peer;
+    uintptr_t base = 0;
+    int64_t chunk_stride = 0;
+    int64_t page_bytes = 0;
+    int64_t num_blocks = 0;
+    int dev_id = 0;
+    bool remote_dram = false;
+    nixlDlistH *handle = nullptr;
+    int refs = 0;
+};
+
 struct Rdma {
     // Heap-allocated and never freed: destroying nixlAgent during static teardown
     // (after UCX / plugin statics are gone) segfaults; the daemon lives as long as the process.
@@ -70,9 +84,10 @@ struct Rdma {
     nixl_opt_args_t opt;                     // pins every call to the UCX backend
     std::mutex mu;                           // regs bookkeeping
     std::unordered_map<uintptr_t, Reg> regs; // local buffers, by base
-    // One VRAM table per remote pool: packed layouts give several views of one buffer
-    // different page sizes, and a table built for one geometry cannot address another.
+    // One descriptor-list lookup per remote pool name; pools sharing identical remote geometry
+    // (such as host-staging layers of the same page size) share one underlying SharedRemoteDlist.
     std::unordered_map<std::string, nixlDlistH *> remote_dlists;
+    std::vector<std::unique_ptr<SharedRemoteDlist>> shared_remote_dlists;
     std::vector<nixl_reg_dlist_t> mem_regs;  // registrations stay alive for the process lifetime
 };
 
@@ -91,13 +106,32 @@ void on_register(const KVPool &p) {
     Rdma &r = Rdma::get();
     std::lock_guard<std::mutex> lock(r.mu);
     if (p.device == PoolDevice::Remote) {
-        // Keyed by pool name, not by base: packed layouts put several page sizes on one
-        // buffer, and each needs its own table.
-        nixl_xfer_dlist_t descs(VRAM_SEG, p.num_blocks);
+        const int dev_id = p.remote_dram ? 0 : p.dev_id;
+        for (auto &entry : r.shared_remote_dlists) {
+            if (entry->peer == p.peer && entry->base == p.base &&
+                entry->chunk_stride == p.chunk_stride && entry->page_bytes == p.page_bytes &&
+                entry->num_blocks == p.num_blocks && entry->dev_id == dev_id &&
+                entry->remote_dram == p.remote_dram) {
+                entry->refs++;
+                r.remote_dlists[p.name] = entry->handle;
+                return;
+            }
+        }
+        nixl_xfer_dlist_t descs(p.remote_dram ? DRAM_SEG : VRAM_SEG, p.num_blocks);
         for (int64_t b = 0; b < p.num_blocks; b++)
             descs[b] = nixlBasicDesc(reinterpret_cast<uintptr_t>(p.block_ptr(b)), p.page_bytes,
-                                     p.dev_id);
-        NIXL_CHECK(r.agent().prepXferDlist(p.peer, descs, r.remote_dlists[p.name], &r.opt));
+                                     dev_id);
+        nixlDlistH *handle = nullptr;
+        NIXL_CHECK(r.agent().prepXferDlist(p.peer, descs, handle, &r.opt));
+        auto entry = std::make_unique<SharedRemoteDlist>(SharedRemoteDlist{
+            p.peer, p.base, p.chunk_stride, p.page_bytes, p.num_blocks, dev_id, p.remote_dram,
+            handle, 1});
+        r.shared_remote_dlists.push_back(std::move(entry));
+        r.remote_dlists[p.name] = handle;
+        if (p.remote_dram) {
+            fprintf(stderr, "[kv_xfer/rdma] remote DRAM staging (%s): %ld pages of %ld B\n",
+                    p.peer.c_str(), p.num_blocks, p.page_bytes);
+        }
         return;
     }
     auto [it, inserted] = r.regs.try_emplace(p.base);
@@ -117,8 +151,18 @@ void on_unregister(const KVPool &p) {
     if (p.device == PoolDevice::Remote) {
         auto it = r.remote_dlists.find(p.name);
         if (it != r.remote_dlists.end()) {
-            NIXL_CHECK(r.agent().releasedDlistH(it->second));
+            nixlDlistH *handle = it->second;
             r.remote_dlists.erase(it);
+            for (auto sit = r.shared_remote_dlists.begin(); sit != r.shared_remote_dlists.end();
+                 ++sit) {
+                if ((*sit)->handle == handle) {
+                    if (--(*sit)->refs <= 0) {
+                        NIXL_CHECK(r.agent().releasedDlistH(handle));
+                        r.shared_remote_dlists.erase(sit);
+                    }
+                    break;
+                }
+            }
         }
         return;
     }
@@ -278,7 +322,7 @@ const Ops &rdma_ops() {
                          rdma::context_destroy,       rdma::context_stream_id,      rdma::context_same_stream,
                          rdma::copy_chunk,            rdma::copy_chunks_batch,      rdma::context_record_event,
                          rdma::context_work_wait_event, rdma::context_cur_wait_event, rdma::context_work_wait_cur,
-                         rdma::context_sync_cur,      nullptr};
+                         rdma::context_sync_cur,      nullptr,                      nullptr};
     return ops;
 }
 

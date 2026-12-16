@@ -50,8 +50,15 @@ def configure_ucx_env(ips: list[str], rank: int | None = None) -> str:
     os.environ["UCX_NET_DEVICES"] = f"{ibdev}:1"
     # One NIC per process; UCX multi-rail rendezvous has crashed here before.
     os.environ["UCX_MAX_RNDV_RAILS"] = "1"
-    os.environ.setdefault("UCX_TLS", "rc,cuda_copy,cuda_ipc")
-    log.info("%s: RDMA NIC %s (%s, %s)", who, ibdev, nic, ip)
+    host_staging = os.environ.get("IAXL_RDMA_HOST_STAGING", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    os.environ.setdefault("UCX_TLS", "rc" if host_staging else "rc,cuda_copy,cuda_ipc")
+    log.info("%s: RDMA NIC %s (%s, %s)%s", who, ibdev, nic, ip,
+             " [host-staging]" if host_staging else "")
     return ibdev
 
 

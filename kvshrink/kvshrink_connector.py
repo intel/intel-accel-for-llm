@@ -302,8 +302,20 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             )
         else:
             self.kvstore = None
-            if not iaxl_envs.IAXL_RDMA_ENABLE:  # compression/DSA run on the daemon node
+            if not iaxl_envs.IAXL_RDMA_ENABLE:  # compression/DSA run on the daemon node in GDR mode
                 self._bind_cpu_affinity()
+                self._bind_intel_accel()
+            elif iaxl_envs.IAXL_RDMA_HOST_STAGING:
+                # Host-staging allocates pinned DRAM and runs local D2H/H2D (CUDA or DSA) on the worker,
+                # so preserve rank-local NUMA CPU and DSA affinity when configured.
+                if envs.VLLM_CPU_OMP_THREADS_BIND and envs.VLLM_CPU_OMP_THREADS_BIND not in ("all", "auto"):
+                    self._bind_cpu_affinity()
+                else:
+                    logger.warning(
+                        "IAXL_RDMA_HOST_STAGING=1 without explicit VLLM_CPU_OMP_THREADS_BIND; "
+                        "skipping CPU affinity binding on worker rank %d",
+                        self.global_rank,
+                    )
                 self._bind_intel_accel()
 
     def _bind_cpu_affinity(self) -> None:

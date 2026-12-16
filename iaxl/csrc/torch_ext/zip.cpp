@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "context.h"
@@ -35,11 +36,11 @@ struct UnzipFromMemWork : std::enable_shared_from_this<UnzipFromMemWork> {
     std::vector<int64_t> cpu_block_indices; // blocks of ctx->cpu_pool()
     std::shared_ptr<std::promise<void>> promise;
 
-    void execute(bool is_retry) {
+    void execute(int retry_count) {
         const auto &chunk_ids = *this->chunk_ids;
         const auto &chunk_indices = *this->chunk_indices;
         PROFILE_SCOPE_FMT("unzip_from_mem_work(%s,retry=%d,l=<%zu,l0=%s:%s:%s>,i=<%zu,i0=%ld>)",
-                          ctx->name().c_str(), is_retry, chunk_ids.size(), label.c_str(),
+                          ctx->name().c_str(), retry_count, chunk_ids.size(), label.c_str(),
                           chunk_ids[0].c_str(), tensor_key.c_str(), chunk_indices.size(),
                           chunk_indices[0]);
 
@@ -58,22 +59,36 @@ struct UnzipFromMemWork : std::enable_shared_from_this<UnzipFromMemWork> {
                 if (!ptr) {
                     mem->release_deletion_guard();
 
-                    if (!is_retry) {
-                        std::cout << "[KVClip] cache miss on unzip (will retry): "
-                                  << kv_pool::make_chunk_label(label, tensor_key, chunk_ids[i])
-                                  << "\n";
+                    // Retry 0 re-queues immediately behind any already-enqueued zip_to_mem task;
+                    // subsequent bounded retries sleep off-queue so an in-flight async D2H->PUT
+                    // from a sibling TP rank can arrive and run on omp_queue without stalling it.
+                    if (retry_count < 2000) {
+                        if (retry_count == 0) {
+                            std::cout << "[KVClip] cache miss on unzip (will retry): "
+                                      << kv_pool::make_chunk_label(label, tensor_key, chunk_ids[i])
+                                      << "\n";
+                        }
                         auto self = shared_from_this();
-                        omp_queue().submit(
-                            [self]() {
-                                try {
-                                    self->execute(true);
-                                } catch (...) {
-                                    IAXL_CHECK(
-                                        false,
-                                        "unzip_from_mem retry: unexpected asynchronous exception");
-                                }
-                            },
-                            TaskQueue::PRIORITY_LOW);
+                        auto resubmit = [self, next_retry = retry_count + 1]() {
+                            omp_queue().submit(
+                                [self, next_retry]() {
+                                    try {
+                                        self->execute(next_retry);
+                                    } catch (...) {
+                                        IAXL_CHECK(false, "unzip_from_mem retry: unexpected "
+                                                          "asynchronous exception");
+                                    }
+                                },
+                                TaskQueue::PRIORITY_LOW);
+                        };
+                        if (retry_count == 0) {
+                            resubmit();
+                        } else {
+                            std::thread([resubmit = std::move(resubmit)]() {
+                                std::this_thread::sleep_for(std::chrono::microseconds(500));
+                                resubmit();
+                            }).detach();
+                        }
                         return;
                     }
 
@@ -111,8 +126,6 @@ void Context::zip_to_mem(kv_pool::Mem &mem, const std::string &label, const std:
     const size_t n = cpu_block_indices.size();
     IAXL_CHECK(chunk_labels.size() == n, "zip_to_mem: chunk_labels and cpu_block_indices differ");
     cpu_pool_.check_indices(cpu_block_indices);
-
-    reset_async_state();
 
     auto *cache_ptr = &mem;
     auto *self = this;
@@ -178,7 +191,7 @@ void Context::unzip_from_mem(kv_pool::Mem &mem, const std::string &label,
     omp_queue().submit(
         [work]() {
             try {
-                work->execute(false);
+                work->execute(0);
             } catch (...) {
                 IAXL_CHECK(false, "unzip_from_mem: unexpected asynchronous exception");
             }

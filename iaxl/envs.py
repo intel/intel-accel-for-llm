@@ -107,6 +107,10 @@ class Envs:
         self.IAXL_API_WORKER_BASE_PORT = _int("IAXL_API_WORKER_BASE_PORT", 18800)
 
         self.IAXL_RDMA_ENABLE = _bool("IAXL_RDMA_ENABLE")
+        self.IAXL_RDMA_HOST_STAGING = _bool("IAXL_RDMA_HOST_STAGING")
+        self.IAXL_RDMA_CLIENT_STAGING_POOL_SIZE_GB = _float_or_none(
+            "IAXL_RDMA_CLIENT_STAGING_POOL_SIZE_GB"
+        )
         # Comma lists (a single IP is allowed): rank r uses entry r % len; entry 0 is also the control-plane IP.
         self.IAXL_RDMA_DAEMON_NIC_IPS = _str("IAXL_RDMA_DAEMON_NIC_IPS", "")
         self.IAXL_RDMA_CLIENT_NIC_IPS = _str("IAXL_RDMA_CLIENT_NIC_IPS", "")

@@ -85,7 +85,7 @@ Registry &registry() {
 bool same_geometry(const KVPool &a, const KVPool &b) {
     return a.base == b.base && a.device == b.device && a.shape == b.shape &&
            a.elem_size == b.elem_size && a.dtype == b.dtype &&
-           a.chunk_stride == b.chunk_stride;
+           a.chunk_stride == b.chunk_stride && a.remote_dram == b.remote_dram;
 }
 
 const KVPool &register_with_tensor(KVPool pool, const torch::Tensor *t) {
@@ -105,9 +105,13 @@ const KVPool &register_with_tensor(KVPool pool, const torch::Tensor *t) {
     // several page sizes. Each pool reads its pages through its own base, chunk_stride and
     // page_bytes and picks shuffle and lossy mask from its own dtype, so nothing has to
     // agree across pools sharing a base. What stays checked is the property that makes
-    // those offsets meaningful: a page fits inside its stride, and every byte the pool
-    // addresses belongs to the storage it was registered with.
-    IAXL_CHECK(pool.page_bytes <= pool.chunk_stride, "a page must fit inside its chunk stride");
+    // those offsets meaningful: a page fits inside its stride (except a remote slot-pool view,
+    // whose starts are spaced by slot_bytes while multi-slot allocations stay non-overlapping),
+    // and every byte the pool addresses belongs to the storage it was registered with.
+    if (pool.remote_dram)
+        IAXL_CHECK(pool.chunk_stride > 0, "a remote staging pool must have positive slot stride");
+    else
+        IAXL_CHECK(pool.page_bytes <= pool.chunk_stride, "a page must fit inside its chunk stride");
     if (pool.storage_bytes > 0)
         IAXL_CHECK(pool.base >= pool.storage_base &&
                        pool.base - pool.storage_base + pool.total_bytes <= pool.storage_bytes,
@@ -210,12 +214,22 @@ const KVPool &register_kv_pool_gpu(std::string name, const torch::Tensor &t) {
 
 const KVPool &register_kv_pool_remote(std::string name, const std::string &peer, uintptr_t base,
                                       const std::vector<int64_t> &shape, int64_t elem_size,
-                                      int32_t dtype, int dev_id, int64_t chunk_stride) {
+                                      int32_t dtype, int dev_id, int64_t chunk_stride,
+                                      bool remote_dram) {
     KVPool p = make_kv_pool(base, PoolDevice::Remote, dev_id, shape, elem_size, dtype,
                             chunk_stride);
     p.name = std::move(name);
     p.peer = peer;
+    p.remote_dram = remote_dram;
     return register_kv_pool(std::move(p));
+}
+
+torch::Tensor pool_tensor(std::string_view name) {
+    auto &r = registry();
+    std::lock_guard<std::mutex> lock(r.mu);
+    auto it = r.tensors.find(std::string(name));
+    IAXL_CHECK(it != r.tensors.end(), "pool has no local tensor");
+    return it->second;
 }
 
 torch::Tensor block_tensor(const torch::Tensor &t, const KVPool &pool, int64_t idx) {

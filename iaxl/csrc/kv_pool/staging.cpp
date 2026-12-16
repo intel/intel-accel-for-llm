@@ -98,6 +98,11 @@ void StagingPool::release(const StagingAlloc &allocation) {
     release_count_++;
 }
 
+torch::Tensor StagingPool::tensor() const {
+    IAXL_CHECK(num_slots_ > 0, "StagingPool is closed");
+    return pool_tensor(NAME);
+}
+
 std::string StagingPool::status() const {
     int64_t largest = 0;
     for (const auto &[_, length] : free_)

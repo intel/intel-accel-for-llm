@@ -4,7 +4,10 @@
 
 **Applies to:** `iaxl/remote_pool/*`. See the [remote_pool design](../design/remote-pool.md).
 
-The complete `KVStore` pipeline (KVFlow, scratch pool, compression, DDR pool, and persistence) runs on the daemon node. Each vLLM worker uses a thin `KVStoreRemote` wrapper with the same interface as the local `KVStore`; requests are forwarded to the daemon over RPC. The daemon initiates data-plane RDMA: `put` uses RDMA READ to read the client's GPU memory, and `get` uses RDMA WRITE to write to the client's GPU memory. The client does not perform data-plane transfers and does not need a GPU copy stream or scratch pool.
+The complete `KVStore` pipeline (KVFlow, staging pool, compression, DDR pool, and persistence) runs on the daemon node. Each vLLM worker uses a thin `KVStoreRemote` wrapper with the same interface as the local `KVStore`; requests are forwarded to the daemon over RPC. Two data-plane modes share the same daemon protocol:
+
+- **Default GDR mode (`IAXL_RDMA_HOST_STAGING=0`)**: `put` uses RDMA READ to read the client's GPU memory, and `get` uses RDMA WRITE to write to the client's GPU memory. The client does not perform data-plane transfers and does not need a GPU copy stream or local staging pool.
+- **Host-staging mode (`IAXL_RDMA_HOST_STAGING=1`)**: the client stages KV blocks in a local pinned DRAM `StagingPool` via async D2H/H2D (CUDA stream or DSA), and the daemon RDMA-READs/WRITEs that host buffer, forming a 4-stage cross-layer pipeline (GPU ↔ local D2H/H2D ↔ RDMA ↔ remote compression/decompression + cache).
 
 ---
 
@@ -65,8 +68,8 @@ Key environment variables (parsed in `iaxl/envs.py` and `setvars.sh`):
 | `KVSHRINK_QAT_DEVICES` | For example, `"0,1|2,3|4,5|6,7"` | Per-rank QAT devices; rank `r` uses entry `r` as `IAXL_QAT_DEVICES`. |
 | `KVSHRINK_DSA_DEVICES` | For example, `"wq0.0|wq1.0|wq2.0|wq3.0"` (optional) | Per-rank DSA work queues, assigned to `IAXL_DSA_WQS`. |
 | `IAXL_KV_COMPRESSION` / `IAXL_QAT_ZIP_ENABLE` / `IAXL_IAA_ZIP_ENABLE` / `IAXL_CPU_ZIP_ENABLE` | See `setvars.sh` | Compression backend settings for the daemon. |
-| `IAXL_SCRATCH_POOL_SIZE_GB` | `8` | Pinned scratch pool size. The daemon uses it to determine the maximum number of in-flight put/get blocks. |
-| `IAXL_DDR_POOL_SIZE_GB` | Unset: one tenth of host RAM | Daemon DDR cache pool budget. |
+| `IAXL_STAGING_POOL_SIZE_GB` | `8` | Per-rank staging pool size in GB on the daemon. Determines the maximum number of in-flight put/get blocks. |
+| `IAXL_DDR_POOL_SIZE_GB` | Unset: auto-sized from host RAM | Per-rank daemon DDR cache pool budget. |
 | `IAXL_CACHE_DIR` | `_data/kvcache` | Root directory for persistence on the daemon (a `chunks.db` and `chunks/` per `(model, tp_size, rank)`). |
 | `IAXL_API_CONTROLLER_PORT` / `IAXL_API_WORKER_BASE_PORT` | `18700` / `18800` | Ports for the management REST API on the daemon. |
 
@@ -87,7 +90,7 @@ export TP_SIZE=4
 export IAXL_KV_COMPRESSION=1
 export IAXL_QAT_ZIP_ENABLE=1
 export KVSHRINK_QAT_DEVICES="0|1|4|5"
-export IAXL_SCRATCH_POOL_SIZE_GB=16
+export IAXL_STAGING_POOL_SIZE_GB=16
 
 ./examples/kvshrink-daemon.sh
 ```
@@ -99,7 +102,7 @@ Startup logs show the RDMA NIC selected by the scheduler and each of the four ra
 | Area | Recommendation |
 | --- | --- |
 | Compression | With QAT, set `IAXL_QAT_ZIP_ENABLE=1` and assign devices with `KVSHRINK_QAT_DEVICES`. With IAA only, set `IAXL_IAA_ZIP_ENABLE=1`. For CPU-only compression, set `IAXL_CPU_ZIP_ENABLE=1`. |
-| Scratch pool | `IAXL_SCRATCH_POOL_SIZE_GB=16` is a useful starting point. Adjust after checking the `pool: N blocks x M descs of L B` log and its `nblocks` value. |
+| Staging pool | `IAXL_STAGING_POOL_SIZE_GB=16` is a useful starting point. Adjust after checking the `StagingPool: N slots x ...` log. |
 | DDR pool | For long contexts or a high hit rate, consider increasing `IAXL_DDR_POOL_SIZE_GB` to `RAM/2`; otherwise use the default. |
 
 ---
@@ -117,10 +120,12 @@ When `IAXL_RDMA_ENABLE=1`, `kvshrink_connector` transparently uses `iaxl.remote_
 | `IAXL_RDMA_DAEMON_PORT` | `5555` | Must match the daemon; the scheduler connects to `5555`, and worker `r` to `5555 + 1 + r`. |
 | `IAXL_RDMA_CLIENT_NIC_IPS` | `10.10.10.11` (required; may be a single IP) | Local RDMA NIC IPs on the client. The first IP is also used by the client scheduler; worker `r` uses the NIC of the IP at index `r % list_length`. |
 | `IAXL_RDMA_TP_SIZE` | `4` | Must match vLLM's `-tp` value. |
+| `IAXL_RDMA_HOST_STAGING` | `0` (default GDR; set `1` for host DRAM staging) | When `1`, the client stages KV blocks in a local pinned `StagingPool` via local D2H/H2D (CUDA stream or DSA) and transfers host-to-host over RDMA with the daemon. |
+| `IAXL_RDMA_CLIENT_STAGING_POOL_SIZE_GB` | Unset: falls back to `IAXL_STAGING_POOL_SIZE_GB` (`8`) | Per-rank local pinned staging pool size (GB) on the client when `IAXL_RDMA_HOST_STAGING=1`. |
 | `MODEL` | `Qwen/Qwen3-32B` | Model ID or local path loaded by vLLM; the client sends the model identifier to the daemon when registering KV caches. |
 | `TP_SIZE` | `4` | vLLM tensor-parallel size. |
 
-Do not configure `KVSHRINK_QAT_DEVICES`, `KVSHRINK_DSA_DEVICES`, `IAXL_QAT_*`, `IAXL_CPU_ZIP_*`, `IAXL_IAA_*`, `IAXL_SCRATCH_POOL_SIZE_GB`, or `IAXL_DDR_POOL_SIZE_GB` on the client; these apply only to the daemon.
+In default GDR mode (`IAXL_RDMA_HOST_STAGING=0`), do not configure `KVSHRINK_QAT_DEVICES`, `KVSHRINK_DSA_DEVICES`, `IAXL_QAT_*`, `IAXL_CPU_ZIP_*`, `IAXL_IAA_*`, `IAXL_STAGING_POOL_SIZE_GB`, or `IAXL_DDR_POOL_SIZE_GB` on the client; these apply only to the daemon. With `IAXL_RDMA_HOST_STAGING=1`, compression and cache pools still live on the daemon (toggle `IAXL_KV_COMPRESSION=1/0` on the daemon), while the client enables its local `StagingPool` and per-rank CPU NUMA (and optional `IAXL_DSA_GD_ENABLE=1`) affinity.
 
 ### 3.2 Build and Start
 
@@ -136,6 +141,9 @@ export IAXL_RDMA_CLIENT_NIC_IPS=10.10.10.11   # Single NIC; see section 3.3 for 
 export IAXL_RDMA_TP_SIZE=4
 export TP_SIZE=4
 export MODEL=Qwen/Qwen3-32B
+# Optional: enable client host-memory staging (D2H/H2D + host RDMA) instead of GDR
+# export IAXL_RDMA_HOST_STAGING=1
+# export IAXL_STAGING_POOL_SIZE_GB=16
 
 ./examples/kvshrink-vllm-serve.sh
 ```

@@ -46,6 +46,7 @@ struct KVPool {
     int64_t elem_size = 0;
     int32_t dtype = -1; // c10::ScalarType as an integer; this header stays torch-free
     bool pinned = false;
+    bool remote_dram = false; // Remote pool resides in peer host DRAM (staging) rather than VRAM
 
     int64_t num_blocks = 0;       // shape[0]
     int64_t page_bytes = 0;       // elem_size * prod(shape[1:])
@@ -107,7 +108,9 @@ const KVPool &register_kv_pool_cpu(std::string name, const torch::Tensor &t);
 const KVPool &register_kv_pool_gpu(std::string name, const torch::Tensor &t);
 const KVPool &register_kv_pool_remote(std::string name, const std::string &peer, uintptr_t base,
                                       const std::vector<int64_t> &shape, int64_t elem_size,
-                                      int32_t dtype, int dev_id, int64_t chunk_stride = 0);
+                                      int32_t dtype, int dev_id, int64_t chunk_stride = 0,
+                                      bool remote_dram = false);
+torch::Tensor pool_tensor(std::string_view name);
 
 // Block idx as a view of `t` (the tensor the pool was registered with).
 torch::Tensor block_tensor(const torch::Tensor &t, const KVPool &pool, int64_t idx);
@@ -297,6 +300,7 @@ class StagingPool {
     int64_t slot_bytes() const { return slot_bytes_; }
     int64_t available() const { return num_slots_ - used_; }
     size_t total_bytes() const { return static_cast<size_t>(num_slots_) * slot_bytes_; }
+    torch::Tensor tensor() const;
     std::string status() const;
 
   private:
