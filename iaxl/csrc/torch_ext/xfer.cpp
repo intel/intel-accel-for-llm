@@ -133,35 +133,36 @@ static void mark_ticket_wait(uint64_t) {}
 
 void XferMark::wait_issued() {
     recorded.get();
-    mark_ticket_wait(ticket); // DSA copies are on no stream: only their ticket says they are done
+    mark_ticket_wait(point->ticket); // DSA copies are on no stream: only their ticket says they are done
 }
 
 bool XferMark::done() {
     if (recorded.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
         return false;
-    return ops->event_query(event) && mark_ticket_done(ticket);
+    return ops()->event_query(event()) && mark_ticket_done(point->ticket);
 }
 
 void XferMark::stream_wait(kv_xfer::stream_t stream) {
     wait_issued();
-    ops->stream_wait_event(stream, event);
+    ops()->stream_wait_event(stream, event());
 }
 
 void XferMark::wait() {
     wait_issued();
-    ops->event_synchronize(event);
+    ops()->event_synchronize(event());
 }
 
 std::shared_ptr<XferMark> Context::xfer_mark() {
     auto mark = std::make_shared<XferMark>();
-    mark->ops = ops_;
-    mark->event = ops_->event_acquire();
-    mark->h2d = (direction_ == GpuTransferDirection::H2D);
+    auto point = mark->point = std::make_shared<XferMark::Point>();
+    point->ops = ops_;
+    point->event = ops_->event_acquire();
+    point->h2d = (direction_ == GpuTransferDirection::H2D);
     auto x = xctx_;
-    // The task keeps the mark alive until it ran; the future is set after the ticket snapshot.
-    mark->recorded = queue_->submit([x, mark]() {
-        mark->ops->context_record_event(x, mark->event);
-        mark->ticket = mark_ticket(mark->h2d);
+    // The task keeps the point alive until it ran; the future is set after the ticket snapshot.
+    mark->recorded = queue_->submit([x, point]() {
+        point->ops->context_record_event(x, point->event);
+        point->ticket = mark_ticket(point->h2d);
     });
     return mark;
 }
@@ -174,7 +175,7 @@ void Context::xfer_after(Context &other) {
         PROFILE_SCOPE("wait_context");
         // The host waits only for other's thread to have issued the copies; the stream waits for them.
         mark->wait_issued();
-        mark->ops->context_work_wait_event(x, mark->event);
+        mark->ops()->context_work_wait_event(x, mark->event());
     });
 }
 

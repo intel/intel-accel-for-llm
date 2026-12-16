@@ -40,16 +40,25 @@ struct XferMark; // xfer.cpp, see Context::xfer_mark()
 // (an immutable snapshot: later copies do not move it). Any number may be outstanding; the
 // event goes back to the pool with the mark.
 struct XferMark {
-    const kv_xfer::Ops *ops = nullptr;
-    kv_xfer::event_t event = nullptr;
-    bool h2d = false;
-    uint64_t ticket = 0;              // written by the transfer thread before `recorded` is set
+    // What the record task fills in. The task owns a reference to the point, never to the
+    // mark: the mark holds the task's future, so capturing the mark would make a cycle that
+    // no reference count ever breaks (the event would never go back to the pool).
+    struct Point {
+        const kv_xfer::Ops *ops = nullptr;
+        kv_xfer::event_t event = nullptr;
+        bool h2d = false;
+        uint64_t ticket = 0; // written by the transfer thread before `recorded` is set
+
+        ~Point() {
+            if (ops)
+                ops->event_release(event);
+        }
+    };
+    std::shared_ptr<Point> point;
     std::shared_future<void> recorded; // the record task
 
-    ~XferMark() {
-        if (ops)
-            ops->event_release(event);
-    }
+    const kv_xfer::Ops *ops() const { return point->ops; }
+    kv_xfer::event_t event() const { return point->event; }
     // Host-side: the thread has recorded the event and the DSA copies before it are done.
     void wait_issued();
     // Non-blocking: every copy before the mark has completed on every engine.
