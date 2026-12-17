@@ -6,7 +6,8 @@ bandwidth sharing and P2P paths.
 
 Depends only on Linux sysfs (lspci / nvidia-smi are optional, used for names) and runs as
 a normal user. When run as root it also reads the PCIe ACS configuration to tell whether
-P2P between devices under the same switch is redirected to the CPU.
+P2P between devices under the same switch is redirected to the CPU, and reads Intel Xeon 6
+IIO registers to report per-device I/O Die placement.
 
 Usage:
   python3 hw_topo.py                        # console report + HTTP server; open the printed URL in a browser
@@ -18,7 +19,7 @@ Output:
   2. GPUs (NVIDIA / Intel / AMD): index (matches nvidia-smi), PCI address, NUMA, local CPUs, link, BAR1, parent switch
   3. NICs: PCI address, netdev / RDMA devices and state, NUMA, link, parent switch
   4. Accelerators: Intel QAT / DSA / IAA (on-die or add-in card), NUMA, driver, WQ / VF state
-  5. Topology tree: NUMA → on-die accelerators, Root Port → PCIe Switch → GPU/NIC, with every link and
+  5. Topology tree: NUMA → (I/O Die →) on-die accelerators, Root Port → PCIe Switch → GPU/NIC, with every link and
      uplink oversubscription
   6. GPU↔GPU / GPU↔NIC affinity matrices (PIX/PXB/PHB/NODE/SYS, same meaning as nvidia-smi topo -m)
 
@@ -57,6 +58,10 @@ QAT_DRV_RE = re.compile(r"qat|4xxx|420xx|c6xx|c3xxx|200xx|dh895xcc|d15xx")  # as
 DSA_IDS = {"0x0b25", "0x11fb", "0x1216"}
 IAA_IDS = {"0x0cfe", "0x1212", "0x1217"}
 IDXD_BUS = "/sys/bus/dsa/devices"
+INTEL_XEON6_CPU_MODELS = {0xad, 0xae, 0xaf}
+INTEL_IIO_DEVICE_ID = "0x09a2"
+IIO_STACK_ID_REG_OFFSET = 0x3f4
+IIO_DIE_ROUTE_REG_OFFSET = 0x4e8
 ACS_BITS = ["SrcValid", "TransBlk", "P2pReqRedir", "P2pCmpltRedir", "UpstreamFwd",
             "EgressCtrl", "DirectTrans"]
 ACS_REDIRECT_MASK = 0b11100  # P2pReqRedir | P2pCmpltRedir | UpstreamFwd
@@ -250,6 +255,159 @@ def acs_ctl(bdf):
     return -1
 
 
+def iommu_dmar_of(bdf):
+    link_path = f"{SYSFS}/{bdf}/iommu"
+    if not os.path.islink(link_path):
+        return ""
+    return os.path.basename(os.path.realpath(link_path))
+
+
+def is_intel_xeon6_cpu():
+    vendor = ""
+    family = -1
+    model = -1
+    for line in rd("/proc/cpuinfo").splitlines():
+        if line.startswith("vendor_id") and not vendor:
+            vendor = line.split(":", 1)[1].strip()
+        elif line.startswith("cpu family") and family < 0:
+            family = parse_int(line.split(":", 1)[1].strip(), -1)
+        elif re.match(r"model\s*:", line) and model < 0:
+            model = parse_int(line.split(":", 1)[1].strip(), -1)
+        if vendor and family >= 0 and model >= 0:
+            break
+    return vendor == "GenuineIntel" and family == 6 and model in INTEL_XEON6_CPU_MODELS
+
+
+def read_iio_io_die(iio_bdf):
+    try:
+        with open(f"{SYSFS}/{iio_bdf}/config", "rb") as config_file:
+            config_bytes = config_file.read()
+    except OSError:
+        return None
+    if len(config_bytes) < IIO_DIE_ROUTE_REG_OFFSET + 4:
+        return None
+    reg_3f4 = int.from_bytes(
+        config_bytes[IIO_STACK_ID_REG_OFFSET:IIO_STACK_ID_REG_OFFSET + 4], "little"
+    )
+    reg_4e8 = int.from_bytes(
+        config_bytes[IIO_DIE_ROUTE_REG_OFFSET:IIO_DIE_ROUTE_REG_OFFSET + 4], "little"
+    )
+    if (reg_4e8 & 0xffff) != 0:
+        return -1
+    stack_in_die = (reg_4e8 >> 24) & 0x1f
+    if stack_in_die == 0:
+        return -1
+    die_from_4e8 = (reg_4e8 >> 29) & 0x7
+    if (reg_3f4 & 0xf0000000) != 0x10000000:
+        return -1
+    die_from_3f4 = (reg_3f4 >> 7) & 0x1
+    if die_from_4e8 != die_from_3f4:
+        return -1
+    return die_from_4e8
+
+
+@dataclass
+class IoDieInfo:
+    status: str
+    by_host_bridge: dict
+    by_dmar: dict
+    dies_per_numa: int
+    show: bool
+
+
+def discover_io_dies():
+    if not is_intel_xeon6_cpu():
+        return IoDieInfo("unavailable", {}, {}, 0, False)
+    iio_bdfs = []
+    for bdf in sorted(os.listdir(SYSFS)):
+        if not bdf.endswith(":00.0"):
+            continue
+        dev_dir = f"{SYSFS}/{bdf}"
+        vendor = rd(dev_dir + "/vendor").lower()
+        device = rd(dev_dir + "/device").lower()
+        if vendor == INTEL and device == INTEL_IIO_DEVICE_ID:
+            iio_bdfs.append(bdf)
+    if not iio_bdfs:
+        return IoDieInfo("unavailable", {}, {}, 0, False)
+
+    by_host_bridge = {}
+    by_dmar = {}
+    ambiguous_dmars = set()
+    dies_by_numa = {}
+    all_dies = set()
+    saw_unreadable = False
+
+    for iio_bdf in iio_bdfs:
+        io_die = read_iio_io_die(iio_bdf)
+        if io_die is None:
+            saw_unreadable = True
+            continue
+        if io_die < 0:
+            continue
+        host_bridge = host_bridge_of(iio_bdf)
+        if host_bridge != "?":
+            by_host_bridge[host_bridge] = io_die
+        dmar = iommu_dmar_of(iio_bdf)
+        if dmar:
+            if dmar in by_dmar and by_dmar[dmar] != io_die:
+                ambiguous_dmars.add(dmar)
+            else:
+                by_dmar[dmar] = io_die
+        all_dies.add(io_die)
+        numa_id = numa_of(iio_bdf)
+        if numa_id >= 0:
+            if numa_id not in dies_by_numa:
+                dies_by_numa[numa_id] = set()
+            dies_by_numa[numa_id].add(io_die)
+
+    for dmar in ambiguous_dmars:
+        by_dmar.pop(dmar, None)
+
+    if not by_host_bridge:
+        if saw_unreadable:
+            return IoDieInfo("needs_root", {}, {}, 0, False)
+        return IoDieInfo("unavailable", {}, {}, 0, False)
+
+    max_dies_per_numa = 0
+    for die_set in dies_by_numa.values():
+        if len(die_set) > max_dies_per_numa:
+            max_dies_per_numa = len(die_set)
+    show = len(all_dies) > 1
+    return IoDieInfo("readable", by_host_bridge, by_dmar, max_dies_per_numa, show)
+
+
+def fmt_io_die(io_die):
+    return str(io_die) if io_die >= 0 else "-"
+
+
+def io_die_label(io_die):
+    return f"I/O Die {io_die}" if io_die >= 0 else "I/O Die unknown"
+
+
+def sorted_io_dies(dies):
+    known = []
+    has_unknown = False
+    for io_die in dies:
+        if io_die >= 0:
+            if io_die not in known:
+                known.append(io_die)
+        else:
+            has_unknown = True
+    known.sort()
+    if has_unknown:
+        known.append(-1)
+    return known
+
+
+def has_dsa_without_local_gpu(numa_gpus, die_gpus, die_accels):
+    if not numa_gpus or die_gpus:
+        return False
+    for accel in die_accels:
+        if accel.kind == "dsa":
+            return True
+    return False
+
+
 def fmt_size(nbytes):
     if nbytes >= 1 << 30:
         return f"{nbytes / (1 << 30):.0f} GiB"
@@ -267,6 +425,7 @@ class Dev:
     name: str = ""
     chain: list = field(default_factory=list)
     numa: int = -1
+    io_die: int = -1
     cpus: str = ""
     link: Link = None
     info: dict = field(default_factory=dict)
@@ -408,6 +567,21 @@ class Topo:
         roots = {d.chain[0] for d in self.eps if d.chain}
         self.roots = sorted(roots, key=lambda r: (numa_of(r), r))
         self.acs_readable = acs_ctl(self.roots[0]) is not None if self.roots else False
+        self.io_die_info = discover_io_dies()
+        self.show_io_die = self.io_die_info.show
+        for dev in self.eps + self.ondie:
+            dev.io_die = self.io_die_of(dev.bdf)
+
+    def io_die_of(self, bdf):
+        if not self.io_die_info.show:
+            return -1
+        host_bridge = host_bridge_of(bdf)
+        if host_bridge in self.io_die_info.by_host_bridge:
+            return self.io_die_info.by_host_bridge[host_bridge]
+        dmar = iommu_dmar_of(bdf)
+        if dmar in self.io_die_info.by_dmar:
+            return self.io_die_info.by_dmar[dmar]
+        return -1
 
     def role(self, bdf):
         """RootPort / SW-Up / SW-Down / EP"""
@@ -656,47 +830,110 @@ def text_report(topo, sysinfo):
         L.append(f" NUMA unknown: {', '.join(d.tag for d in sysinfo['unplaced'])}")
     iommu = f"on ({sysinfo['iommu_groups']} groups)" if sysinfo["iommu_groups"] else "off"
     acs = "readable" if topo.acs_readable else "needs root to read"
-    L.append(f" IOMMU {iommu}   Kernel args [{sysinfo['cmdline']}]   ACS config {acs}")
+    io_die_status = ""
+    if topo.show_io_die:
+        io_die_status = f"   I/O Die readable ({topo.io_die_info.dies_per_numa}/NUMA)"
+    elif topo.io_die_info.status == "needs_root":
+        io_die_status = "   I/O Die needs root to read"
+    L.append(f" IOMMU {iommu}   Kernel args [{sysinfo['cmdline']}]   ACS config {acs}{io_die_status}")
 
     section("GPUs (index matches nvidia-smi; Link = current/max; see the HTML page for full details)")
     rows = []
     for g in topo.gpus:
         sw = topo.switch_of(g)
-        rows.append([g.tag, g.bdf, g.name[:34], g.numa, g.cpus,
-                     f"{g.link.cur()}/{g.link.mx()}", fmt_size(g.info["bar1"]),
-                     g.info.get("mem", "-"), f"SW {sw[5:]}" if sw else f"RP {g.chain[0][5:]}"])
-    L += table(["GPU", "PCI addr", "Name [vendor:dev]", "NUMA", "Local CPUs", "Link", "BAR1",
-                "Memory", "Upstream"], rows) if rows else [" (no GPU found)"]
+        row = [g.tag, g.bdf, g.name[:34], g.numa]
+        if topo.show_io_die:
+            row.append(fmt_io_die(g.io_die))
+        row.extend([g.cpus, f"{g.link.cur()}/{g.link.mx()}", fmt_size(g.info["bar1"]),
+                    g.info.get("mem", "-"), f"SW {sw[5:]}" if sw else f"RP {g.chain[0][5:]}"])
+        rows.append(row)
+    headers = ["GPU", "PCI addr", "Name [vendor:dev]", "NUMA"]
+    if topo.show_io_die:
+        headers.append("I/O Die")
+    headers.extend(["Local CPUs", "Link", "BAR1", "Memory", "Upstream"])
+    L += table(headers, rows) if rows else [" (no GPU found)"]
 
     section("NICs")
     rows = []
     for x in topo.nics:
         sw = topo.switch_of(x)
-        rows.append([x.tag + ("*" if x.info["mlx"] else ""), x.bdf, x.name[:40],
-                     x.info["state"], x.numa, f"{x.link.cur()}/{x.link.mx()}",
-                     f"SW {sw[5:]}" if sw else f"RP {x.chain[0][5:]}"])
-    L += table(["NIC", "PCI addr", "Name [vendor:dev]", "Netdev/RDMA state", "NUMA", "Link", "Upstream"],
-               rows) if rows else [" (no NIC found)"]
+        row = [x.tag + ("*" if x.info["mlx"] else ""), x.bdf, x.name[:40], x.info["state"], x.numa]
+        if topo.show_io_die:
+            row.append(fmt_io_die(x.io_die))
+        row.extend([f"{x.link.cur()}/{x.link.mx()}",
+                    f"SW {sw[5:]}" if sw else f"RP {x.chain[0][5:]}"])
+        rows.append(row)
+    headers = ["NIC", "PCI addr", "Name [vendor:dev]", "Netdev/RDMA state", "NUMA"]
+    if topo.show_io_die:
+        headers.append("I/O Die")
+    headers.extend(["Link", "Upstream"])
+    L += table(headers, rows) if rows else [" (no NIC found)"]
     if any(x.info["mlx"] for x in topo.nics):
         L.append(" * = Mellanox/NVIDIA NIC (supports GPUDirect RDMA)")
 
     section("Accelerators (Intel QAT / DSA / IAA; on-die = Root Complex integrated, no PCIe link; "
             "DSA/IAA tags = idxd names)")
-    rows = [[a.tag, a.bdf, a.name, a.numa, a.info["driver"], topo.location(a), a.info["state"]]
-            for a in topo.accels]
-    L += table(["Accel", "PCI addr", "Name [vendor:dev]", "NUMA", "Driver", "Location", "State"],
-               rows) if rows else [" (no QAT / DSA / IAA found)"]
+    rows = []
+    for a in topo.accels:
+        row = [a.tag, a.bdf, a.name, a.numa]
+        if topo.show_io_die:
+            row.append(fmt_io_die(a.io_die))
+        row.extend([a.info["driver"], topo.location(a), a.info["state"]])
+        rows.append(row)
+    headers = ["Accel", "PCI addr", "Name [vendor:dev]", "NUMA"]
+    if topo.show_io_die:
+        headers.append("I/O Die")
+    headers.extend(["Driver", "Location", "State"])
+    L += table(headers, rows) if rows else [" (no QAT / DSA / IAA found)"]
 
-    section("Topology tree (NUMA → Root Port → PCIe Switch → device; bandwidth = theoretical per direction)")
+    if topo.show_io_die:
+        section("Topology tree (NUMA → I/O Die → Root Port → PCIe Switch → device; bandwidth = theoretical per direction)")
+    else:
+        section("Topology tree (NUMA → Root Port → PCIe Switch → device; bandwidth = theoretical per direction)")
     for n in sysinfo["nodes"] + [dict(id=-1, cpus="?")]:
-        roots = [r for r in topo.roots if numa_of(r) == n["id"]]
-        ondie = [a for a in topo.ondie if a.numa == n["id"]]
+        roots = []
+        for root_bdf in topo.roots:
+            if numa_of(root_bdf) == n["id"]:
+                roots.append(root_bdf)
+        ondie = []
+        for accel in topo.ondie:
+            if accel.numa == n["id"]:
+                ondie.append(accel)
         if not roots and not ondie:
             continue
         L.append(f" NUMA {n['id'] if n['id'] >= 0 else 'unknown'}  CPU {n['cpus']}")
-        L += [" " + s for s in ondie_lines(ondie, last=not roots)]
-        for i, r in enumerate(roots):
-            L += [" " + s for s in tree_lines(topo, r, i == len(roots) - 1)]
+        if topo.show_io_die:
+            die_ids = []
+            for accel in ondie:
+                die_ids.append(accel.io_die)
+            for root_bdf in roots:
+                die_ids.append(topo.io_die_of(root_bdf))
+            ordered_dies = sorted_io_dies(die_ids)
+            for die_index, io_die in enumerate(ordered_dies):
+                is_last_die = die_index == len(ordered_dies) - 1
+                die_conn = "└─ " if is_last_die else "├─ "
+                child_prefix = "    " if is_last_die else " │  "
+                L.append(f" {die_conn}{io_die_label(io_die)}")
+                die_ondie = []
+                for accel in ondie:
+                    if accel.io_die == io_die:
+                        die_ondie.append(accel)
+                die_roots = []
+                for root_bdf in roots:
+                    if topo.io_die_of(root_bdf) == io_die:
+                        die_roots.append(root_bdf)
+                for line in ondie_lines(die_ondie, last=not die_roots):
+                    L.append(child_prefix + line)
+                for root_index, root_bdf in enumerate(die_roots):
+                    is_last_root = root_index == len(die_roots) - 1
+                    for line in tree_lines(topo, root_bdf, is_last_root):
+                        L.append(child_prefix + line)
+        else:
+            for line in ondie_lines(ondie, last=not roots):
+                L.append(" " + line)
+            for root_index, root_bdf in enumerate(roots):
+                for line in tree_lines(topo, root_bdf, root_index == len(roots) - 1):
+                    L.append(" " + line)
         L.append("")
 
     section("GPU ↔ GPU affinity matrix (same as nvidia-smi topo -m)")
@@ -761,16 +998,70 @@ def text_report(topo, sysinfo):
         L.append(f" [Link] ⚠ degraded (width below max): {', '.join(degraded)}"
                  " (check slot / riser / BIOS PCIe settings)")
     if topo.ondie:
-        L.append(" [Accel] on-die QAT / DSA / IAA have no PCIe link; use the ones on the GPU's NUMA node"
-                 " (tools/auto_config.sh does this):")
-        for n in sysinfo["nodes"]:
-            acc = [a for a in n["accels"] if a.ondie]
-            if acc:
-                L.append(f"   NUMA {n['id']} (GPU: {', '.join(g.tag for g in n['gpus']) or '-'})")
-                for k in ACCEL_KINDS:
-                    tags = [a.tag for a in acc if a.kind == k]
-                    if tags:
-                        L.append(f"     {k.upper()}: {', '.join(tags)}")
+        if topo.show_io_die:
+            L.append(" [Accel] on-die QAT / DSA / IAA have no PCIe link; prefer the ones on the GPU's NUMA node"
+                     " and I/O Die (tools/auto_config.sh matches NUMA):")
+            for n in sysinfo["nodes"]:
+                acc = []
+                for accel in n["accels"]:
+                    if accel.ondie:
+                        acc.append(accel)
+                if not acc:
+                    continue
+                L.append(f"   NUMA {n['id']}")
+                die_ids = []
+                for accel in acc:
+                    die_ids.append(accel.io_die)
+                for gpu in n["gpus"]:
+                    die_ids.append(gpu.io_die)
+                for io_die in sorted_io_dies(die_ids):
+                    die_gpus = []
+                    for gpu in n["gpus"]:
+                        if gpu.io_die == io_die:
+                            die_gpus.append(gpu)
+                    die_accels = []
+                    for accel in acc:
+                        if accel.io_die == io_die:
+                            die_accels.append(accel)
+                    gpu_tags = []
+                    for gpu in die_gpus:
+                        gpu_tags.append(gpu.tag)
+                    gpu_text = ", ".join(gpu_tags) if gpu_tags else "-"
+                    warn = ""
+                    if has_dsa_without_local_gpu(n["gpus"], die_gpus, die_accels):
+                        warn = ("  ⚠ DSA on this I/O Die has no local GPU"
+                                " (cross-I/O-Die H2D writes to GPU BAR1 are slower on small blocks)")
+                    L.append(f"     {io_die_label(io_die)} (GPU: {gpu_text}){warn}")
+                    for kind in ACCEL_KINDS:
+                        tags = []
+                        for accel in die_accels:
+                            if accel.kind == kind:
+                                tags.append(accel.tag)
+                        if tags:
+                            L.append(f"       {kind.upper()}: {', '.join(tags)}")
+        else:
+            L.append(" [Accel] on-die QAT / DSA / IAA have no PCIe link; use the ones on the GPU's NUMA node"
+                     " (tools/auto_config.sh does this):")
+            for n in sysinfo["nodes"]:
+                acc = []
+                for accel in n["accels"]:
+                    if accel.ondie:
+                        acc.append(accel)
+                if acc:
+                    gpu_tags = []
+                    for gpu in n["gpus"]:
+                        gpu_tags.append(gpu.tag)
+                    gpu_text = ", ".join(gpu_tags) if gpu_tags else "-"
+                    L.append(f"   NUMA {n['id']} (GPU: {gpu_text})")
+                    for kind in ACCEL_KINDS:
+                        tags = []
+                        for accel in acc:
+                            if accel.kind == kind:
+                                tags.append(accel.tag)
+                        if tags:
+                            L.append(f"     {kind.upper()}: {', '.join(tags)}")
+            if topo.io_die_info.status == "needs_root":
+                L.append("   run as root to check I/O Die placement between GPUs and on-die accelerators")
     return L
 
 
@@ -784,6 +1075,8 @@ th,td{border:1px solid #ccc;padding:4px 8px;text-align:left;white-space:nowrap} 
 .mono{font-family:ui-monospace,Menlo,Consolas,monospace}
 .numa{border:2px solid #607d8b;border-radius:8px;margin:14px 0;padding:10px;background:#fff}
 .numa-hdr{font-weight:600;color:#37474f;margin-bottom:8px}
+.iodie{border:1px solid #90a4ae;border-radius:6px;margin:8px 0;padding:8px;background:#fcfdfe}
+.iodie-hdr{font-size:13px;font-weight:600;color:#455a64;margin-bottom:6px}
 .row{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-start}
 .rp{border:1px dashed #90a4ae;border-radius:6px;padding:8px;background:#f5f7f8}
 .hdr{font-size:12px;font-weight:600;margin-bottom:4px} .hdr small{font-weight:400;color:#666}
@@ -915,10 +1208,15 @@ def html_report(topo, sysinfo, text):
     P = [f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Topology {h(sysinfo['host'])}"
          f"</title><style>{CSS}</style></head><body>"]
     P.append(f"<h1>CPU / GPU / NIC / PCIe topology — {h(sysinfo['host'])}</h1>")
+    io_die_sub = ""
+    if topo.show_io_die:
+        io_die_sub = f" · I/O Die readable ({topo.io_die_info.dies_per_numa}/NUMA)"
+    elif topo.io_die_info.status == "needs_root":
+        io_die_sub = " · I/O Die needs root to read"
     P.append(f"<div class='sub'>{h(sysinfo['cpu'])} × {sysinfo['sockets']} socket · "
              f"Kernel {h(sysinfo['kernel'])} · {datetime.datetime.now():%Y-%m-%d %H:%M} · "
              f"IOMMU {'on (%d groups)' % sysinfo['iommu_groups'] if sysinfo['iommu_groups'] else 'off'}"
-             f" · Kernel args [{h(sysinfo['cmdline'])}]</div>")
+             f" · Kernel args [{h(sysinfo['cmdline'])}]{h(io_die_sub)}</div>")
 
     P.append("<h2>Topology</h2><div class='legend'><span class='gpu'>GPU</span>"
              "<span class='nic'>NIC</span><span class='nic mlx'>Mellanox NIC</span>"
@@ -927,49 +1225,123 @@ def html_report(topo, sysinfo, text):
              "<span class='other'>Other</span> &nbsp; link labels are theoretical per-direction "
              "bandwidth; orange = idle-downclocked, red = degraded (width below max)</div>")
     for n in sysinfo["nodes"] + [dict(id=-1)]:
-        roots = [r for r in topo.roots if numa_of(r) == n["id"]]
-        ondie = [a for a in topo.ondie if a.numa == n["id"]]
+        roots = []
+        for root_bdf in topo.roots:
+            if numa_of(root_bdf) == n["id"]:
+                roots.append(root_bdf)
+        ondie = []
+        for accel in topo.ondie:
+            if accel.numa == n["id"]:
+                ondie.append(accel)
         if not roots and not ondie:
             continue
         hdr = (f"NUMA {n['id']} · CPU {h(n['cpus'])} · Memory {n['mem_gb']:.0f} GB" if n["id"] >= 0
                else "NUMA unknown")
         P.append(f"<div class='numa'><div class='numa-hdr'>{hdr}</div>")
-        if ondie:
-            P.append("<div class='ondie'>" + "".join(
-                html_ondie_row(k, [a for a in ondie if a.kind == k])
-                for k in ACCEL_KINDS if any(a.kind == k for a in ondie)) + "</div>")
-        P.append("<div class='row'>")
-        P += [html_node(topo, r) for r in roots]
-        P.append("</div></div>")
+        if topo.show_io_die:
+            numa_gpus = n.get("gpus", [])
+            die_ids = []
+            for accel in ondie:
+                die_ids.append(accel.io_die)
+            for root_bdf in roots:
+                die_ids.append(topo.io_die_of(root_bdf))
+            for io_die in sorted_io_dies(die_ids):
+                die_ondie = []
+                for accel in ondie:
+                    if accel.io_die == io_die:
+                        die_ondie.append(accel)
+                die_roots = []
+                for root_bdf in roots:
+                    if topo.io_die_of(root_bdf) == io_die:
+                        die_roots.append(root_bdf)
+                die_gpus = []
+                for gpu in numa_gpus:
+                    if gpu.io_die == io_die:
+                        die_gpus.append(gpu)
+                badge = ""
+                if has_dsa_without_local_gpu(numa_gpus, die_gpus, die_ondie):
+                    badge = '<span class="badge">DSA has no local GPU</span>'
+                P.append(f"<div class='iodie'><div class='iodie-hdr'>{h(io_die_label(io_die))}{badge}</div>")
+                if die_ondie:
+                    ondie_html = []
+                    for kind in ACCEL_KINDS:
+                        kind_devs = []
+                        for accel in die_ondie:
+                            if accel.kind == kind:
+                                kind_devs.append(accel)
+                        if kind_devs:
+                            ondie_html.append(html_ondie_row(kind, kind_devs))
+                    P.append("<div class='ondie'>" + "".join(ondie_html) + "</div>")
+                if die_roots:
+                    P.append("<div class='row'>")
+                    for root_bdf in die_roots:
+                        P.append(html_node(topo, root_bdf))
+                    P.append("</div>")
+                P.append("</div>")
+            P.append("</div>")
+        else:
+            if ondie:
+                ondie_html = []
+                for kind in ACCEL_KINDS:
+                    kind_devs = []
+                    for accel in ondie:
+                        if accel.kind == kind:
+                            kind_devs.append(accel)
+                    if kind_devs:
+                        ondie_html.append(html_ondie_row(kind, kind_devs))
+                P.append("<div class='ondie'>" + "".join(ondie_html) + "</div>")
+            P.append("<div class='row'>")
+            for root_bdf in roots:
+                P.append(html_node(topo, root_bdf))
+            P.append("</div></div>")
 
     P.append("<h2>GPUs</h2>")
     rows = []
     for g in topo.gpus:
         sw = topo.switch_of(g)
-        rows.append([g.tag, g.bdf, g.name, g.numa, g.cpus,
-                     f"{g.link.cur()} / {g.link.mx()}", f"{g.link.max_bw:.1f}",
-                     fmt_size(g.info["bar1"]), g.info.get("mem", "-"),
-                     sw or "direct", g.chain[0], g.info["driver"]])
-    P.append(html_table(["GPU", "PCI addr", "Name [vendor:dev]", "NUMA", "Local CPUs",
-                         "Link cur / max", "GB/s", "BAR1", "Memory", "Switch", "RootPort", "Driver"],
-                        rows) if rows else "<p>No GPU found</p>")
+        row = [g.tag, g.bdf, g.name, g.numa]
+        if topo.show_io_die:
+            row.append(fmt_io_die(g.io_die))
+        row.extend([g.cpus, f"{g.link.cur()} / {g.link.mx()}", f"{g.link.max_bw:.1f}",
+                    fmt_size(g.info["bar1"]), g.info.get("mem", "-"),
+                    sw or "direct", g.chain[0], g.info["driver"]])
+        rows.append(row)
+    headers = ["GPU", "PCI addr", "Name [vendor:dev]", "NUMA"]
+    if topo.show_io_die:
+        headers.append("I/O Die")
+    headers.extend(["Local CPUs", "Link cur / max", "GB/s", "BAR1", "Memory", "Switch", "RootPort", "Driver"])
+    P.append(html_table(headers, rows) if rows else "<p>No GPU found</p>")
 
     P.append("<h2>NICs</h2>")
     rows = []
     for x in topo.nics:
         sw = topo.switch_of(x)
-        rows.append([x.tag, x.bdf, x.name + (" (Mellanox)" if x.info["mlx"] else ""),
-                     x.info["state"], x.numa, f"{x.link.cur()} / {x.link.mx()}",
-                     f"{x.link.max_bw:.1f}", sw or "direct", x.chain[0], x.info["driver"]])
-    P.append(html_table(["NIC", "PCI addr", "Name [vendor:dev]", "Netdev/RDMA state", "NUMA",
-                         "Link cur / max", "GB/s", "Switch", "RootPort", "Driver"], rows)
-             if rows else "<p>No NIC found</p>")
+        row = [x.tag, x.bdf, x.name + (" (Mellanox)" if x.info["mlx"] else ""),
+               x.info["state"], x.numa]
+        if topo.show_io_die:
+            row.append(fmt_io_die(x.io_die))
+        row.extend([f"{x.link.cur()} / {x.link.mx()}",
+                    f"{x.link.max_bw:.1f}", sw or "direct", x.chain[0], x.info["driver"]])
+        rows.append(row)
+    headers = ["NIC", "PCI addr", "Name [vendor:dev]", "Netdev/RDMA state", "NUMA"]
+    if topo.show_io_die:
+        headers.append("I/O Die")
+    headers.extend(["Link cur / max", "GB/s", "Switch", "RootPort", "Driver"])
+    P.append(html_table(headers, rows) if rows else "<p>No NIC found</p>")
 
     P.append("<h2>Accelerators (Intel QAT / DSA / IAA)</h2>")
-    rows = [[a.tag, a.bdf, a.name, a.numa, a.info["driver"], topo.location(a), a.info["state"]]
-            for a in topo.accels]
-    P.append(html_table(["Accel", "PCI addr", "Name [vendor:dev]", "NUMA", "Driver", "Location", "State"],
-                        rows) if rows else "<p>No QAT / DSA / IAA found</p>")
+    rows = []
+    for a in topo.accels:
+        row = [a.tag, a.bdf, a.name, a.numa]
+        if topo.show_io_die:
+            row.append(fmt_io_die(a.io_die))
+        row.extend([a.info["driver"], topo.location(a), a.info["state"]])
+        rows.append(row)
+    headers = ["Accel", "PCI addr", "Name [vendor:dev]", "NUMA"]
+    if topo.show_io_die:
+        headers.append("I/O Die")
+    headers.extend(["Driver", "Location", "State"])
+    P.append(html_table(headers, rows) if rows else "<p>No QAT / DSA / IAA found</p>")
 
     P.append("<h2>GPU ↔ GPU affinity matrix</h2>")
     if len(topo.gpus) > 1:
