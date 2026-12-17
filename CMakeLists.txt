@@ -73,8 +73,13 @@ file(GLOB QAT_ZIP_SRCS CONFIGURE_DEPENDS "${IAXL_CSRC_DIR}/qat_zip/*.c")
 file(GLOB CPU_ZIP_SRCS CONFIGURE_DEPENDS "${IAXL_CSRC_DIR}/cpu_zip/*.c")
 file(GLOB IAA_ZIP_SRCS CONFIGURE_DEPENDS "${IAXL_CSRC_DIR}/iaa_zip/*.c")
 file(GLOB COMMON_SRCS CONFIGURE_DEPENDS "${IAXL_CSRC_DIR}/common/*.c" "${IAXL_CSRC_DIR}/common/*.cpp")
+file(GLOB KV_QUANT_SRCS CONFIGURE_DEPENDS "${IAXL_CSRC_DIR}/kv_quant/*.cpp")
 set(IAXL_SRCS ${TORCH_EXT_SRCS} ${KV_POOL_SRCS} ${KV_ZIP_SRCS} ${QAT_ZIP_SRCS} ${CPU_ZIP_SRCS}
-              ${IAA_ZIP_SRCS} ${COMMON_SRCS})
+              ${IAA_ZIP_SRCS} ${COMMON_SRCS} ${KV_QUANT_SRCS})
+# The codec families use AVX-512 (checked at run time in codec.cpp, which stays generic).
+set_source_files_properties(
+    "${IAXL_CSRC_DIR}/kv_quant/tqmse.cpp" "${IAXL_CSRC_DIR}/kv_quant/intq.cpp"
+    PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq")
 
 if(DEVICE STREQUAL "cuda")
     list(APPEND IAXL_SRCS "${IAXL_CSRC_DIR}/kv_xfer/cuda.cpp" "${IAXL_CSRC_DIR}/kv_xfer/dsa.cpp")
@@ -163,7 +168,7 @@ target_link_options(torch_ext PRIVATE -fopenmp)
 target_include_directories(
     torch_ext
     PRIVATE "${PYTORCH_PATH}/include" "${PYTORCH_PATH}/include/torch/csrc/api/include"
-            "${IAXL_CSRC_DIR}/include" "${IAXL_CSRC_DIR}/torch_ext"
+            "${IAXL_CSRC_DIR}" "${IAXL_CSRC_DIR}/include" "${IAXL_CSRC_DIR}/torch_ext"
             "${QAT_INCLUDE_DIR}" "${QPL_PREFIX}/include")
 target_link_directories(torch_ext PRIVATE "${PYTORCH_PATH}/lib" "${IAXL_LIB_DIR}")
 find_package(ZLIB REQUIRED)

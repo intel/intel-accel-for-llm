@@ -25,9 +25,50 @@ using namespace profiler;
 
 enum class GpuTransferDirection { H2D, D2H };
 
+namespace iaxl::kv_quant {
+struct Codec;
+}
+
 inline TaskQueue &h2d_queue();
 inline TaskQueue &d2h_queue();
 inline TaskQueue &omp_queue();
+
+struct XferMark; // xfer.cpp, see Context::xfer_mark()
+
+// A point in a context's transfer sequence (Context::xfer_mark()): the event its thread records
+// behind the copies issued so far and, with DSA, the direction's latest ticket at that moment
+// (an immutable snapshot: later copies do not move it). Any number may be outstanding; the
+// event goes back to the pool with the mark.
+struct XferMark {
+    // What the record task fills in. The task owns a reference to the point, never to the
+    // mark: the mark holds the task's future, so capturing the mark would make a cycle that
+    // no reference count ever breaks (the event would never go back to the pool).
+    struct Point {
+        const kv_xfer::Ops *ops = nullptr;
+        kv_xfer::event_t event = nullptr;
+        bool h2d = false;
+        uint64_t ticket = 0; // written by the transfer thread before `recorded` is set
+
+        ~Point() {
+            if (ops)
+                ops->event_release(event);
+        }
+    };
+    std::shared_ptr<Point> point;
+    std::shared_future<void> recorded; // the record task
+
+    const kv_xfer::Ops *ops() const { return point->ops; }
+    kv_xfer::event_t event() const { return point->event; }
+    // Host-side: the thread has recorded the event and the DSA copies before it are done.
+    void wait_issued();
+    // Non-blocking: every copy before the mark has completed on every engine.
+    bool done();
+    // The work submitted to `stream` from now on starts once the copies before the mark are
+    // done; the host waits only for the record (and, with DSA, for the copies themselves).
+    void stream_wait(kv_xfer::stream_t stream);
+    // Blocks the caller until the copies before the mark are done.
+    void wait();
+};
 
 class Context {
   public:
@@ -81,6 +122,23 @@ class Context {
     void xfer_wait_cur_stream(bool sync_cur_stream = false);
     void xfer_wait_stream(kv_xfer::event_t wait_event);
     bool xfer_wait_stream(pybind11::object cur_stream);
+    // A point in this context's transfer sequence; the host does not wait. The mark's
+    // done() / stream_wait() / wait() (XferMark) then tell whether, or make a stream or the
+    // caller wait until, every copy submitted to this context's queue before the mark is
+    // done, whichever engine runs them (CUDA / XPU events; DSA via a ticket snapshot). Not
+    // xfer_finish() / xfer_wait(): those are the engine thread's one-shot pair over the
+    // context's single future and event, unlocked fields that xfer_wait() requires valid and
+    // then consumes, so they belong to one thread and one waiter. A mark owns its event: any
+    // number may be outstanding and the context is untouched.
+    std::shared_ptr<XferMark> xfer_mark();
+    // The transfers submitted to this context from now on start once the transfers submitted
+    // to `other` so far are complete, whichever threads and engines run them. Lets a load into
+    // GPU blocks follow a save of them (H2D and D2H run on separate threads and overlap).
+    void xfer_after(Context &other);
+    // The work submitted to `stream` from now on starts once the transfers submitted to this
+    // context so far (xfer_finish() called) are complete, whichever engine runs them. The host
+    // waits only for this context's thread to have issued them, not for the GPU.
+    void stream_wait_xfer(pybind11::object stream);
 
     void zip_to_mem(kv_pool::Mem &mem, const std::string &label, const std::string &tensor_key,
                     const std::vector<std::string> &chunk_labels,
@@ -98,6 +156,21 @@ class Context {
     bool zip_is_complete();
     void unzip_wait();
     bool unzip_is_complete();
+
+    // Lossy encoding of this (D2H) context's CPU blocks into `quant_pool` (quant.cpp,
+    // kv_quant/codec.h): quant_open() once, then quant_chunks(ids, event) encodes blocks `ids`
+    // of the CPU pool into the same indices of the quant pool on the omp_queue() thread (the
+    // codec spreads a task over its OpenMP team / IAXL's thread pool, parallel.h), once the
+    // transfers submitted to this context so far are complete and `event` (a CUDA event already
+    // recorded, or 0) has fired. Encodes run in submission order (one queue, one priority).
+    void quant_open(const std::string &quant_pool, const std::string &codec, int head_dim,
+                    int elem_size);
+    void quant_chunks(const std::vector<int64_t> &ids, uintptr_t event);
+    // The transfers submitted to this (H2D) context from now on start once the encodes
+    // submitted to `save` so far are done; the host does not wait.
+    void xfer_after_quant(Context &save);
+    size_t quant_pending() const { return quant_pending_.load(std::memory_order_acquire); }
+    void quant_wait();
 
     void reset_async_state() { event_recorded_.store(false, std::memory_order_release); }
 
@@ -139,6 +212,10 @@ class Context {
             name_ = std::move(other.name_);
             zip_future_ = std::move(other.zip_future_);
             unzip_future_ = std::move(other.unzip_future_);
+            quant_codec_ = std::move(other.quant_codec_);
+            quant_pool_ = other.quant_pool_;
+            quant_last_ = std::move(other.quant_last_);
+            quant_pending_.store(other.quant_pending_.exchange(0), std::memory_order_relaxed);
 
             other.xctx_ = nullptr;
             other.event_ = nullptr;
@@ -154,6 +231,7 @@ class Context {
         IAXL_CHECK(!xfer_last_future_.valid(), "Context destroyed before xfer_wait completed");
         IAXL_CHECK(!zip_future_.valid(), "Context destroyed before zip_wait completed");
         IAXL_CHECK(!unzip_future_.valid(), "Context destroyed before unzip_wait completed");
+        IAXL_CHECK(quant_pending() == 0, "Context destroyed before quant_wait completed");
     }
 
     // Called on the H2D/D2H thread as each copy op starts; the first one opens this
@@ -185,6 +263,10 @@ class Context {
     std::string name_;
     std::future<void> zip_future_;
     std::future<void> unzip_future_;
+    std::shared_ptr<const iaxl::kv_quant::Codec> quant_codec_;
+    const kv_pool::KVPool *quant_pool_ = nullptr;
+    std::shared_future<void> quant_last_; // the latest encode task: FIFO, so it covers the others
+    std::atomic<size_t> quant_pending_{0};
 };
 
 inline TaskQueue &h2d_queue() {

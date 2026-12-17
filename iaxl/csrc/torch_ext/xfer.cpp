@@ -4,6 +4,7 @@
 #include "context.h"
 
 #include <chrono>
+#include <memory>
 #include <vector>
 
 void Context::xfer_chunks_batch(const std::vector<int64_t> &chunk_indices,
@@ -115,5 +116,86 @@ bool Context::xfer_wait_stream(pybind11::object cur_stream) {
         return true;
     }
     return false;
+}
+
+// XferMark: the event the context's thread records behind the copies issued so far, and the
+// direction's DSA ticket at that moment (the thread issues in FIFO order, so the snapshot
+// covers every DSA batch it submitted before, from any context of that direction).
+#if defined(CUDA_SUPPORT) && defined(DSA_SUPPORT)
+static uint64_t mark_ticket(bool h2d) { return kv_xfer::dsa_last_ticket(h2d); }
+static bool mark_ticket_done(uint64_t ticket) { return kv_xfer::dsa_ticket_done(ticket); }
+static void mark_ticket_wait(uint64_t ticket) { kv_xfer::dsa_wait_ticket(ticket); }
+#else
+static uint64_t mark_ticket(bool) { return 0; }
+static bool mark_ticket_done(uint64_t) { return true; }
+static void mark_ticket_wait(uint64_t) {}
+#endif
+
+void XferMark::wait_issued() {
+    recorded.get();
+    mark_ticket_wait(point->ticket); // DSA copies are on no stream: only their ticket says they are done
+}
+
+bool XferMark::done() {
+    if (recorded.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return false;
+    return ops()->event_query(event()) && mark_ticket_done(point->ticket);
+}
+
+void XferMark::stream_wait(kv_xfer::stream_t stream) {
+    wait_issued();
+    ops()->stream_wait_event(stream, event());
+}
+
+void XferMark::wait() {
+    wait_issued();
+    ops()->event_synchronize(event());
+}
+
+std::shared_ptr<XferMark> Context::xfer_mark() {
+    auto mark = std::make_shared<XferMark>();
+    auto point = mark->point = std::make_shared<XferMark::Point>();
+    point->ops = ops_;
+    point->event = ops_->event_acquire();
+    point->h2d = (direction_ == GpuTransferDirection::H2D);
+    auto x = xctx_;
+    // The task keeps the point alive until it ran; the future is set after the ticket snapshot.
+    mark->recorded = queue_->submit([x, point]() {
+        point->ops->context_record_event(x, point->event);
+        point->ticket = mark_ticket(point->h2d);
+    });
+    return mark;
+}
+
+void Context::xfer_after(Context &other) {
+    PROFILE_SCOPE_FMT("xfer_after(%s<-%s)", name_.c_str(), other.name_.c_str());
+    IAXL_CHECK(ops_ == other.ops_, "xfer_after: the contexts use different transfer backends");
+    auto x = xctx_;
+    queue_->submit([x, mark = other.xfer_mark()]() {
+        PROFILE_SCOPE("wait_context");
+        // The host waits only for other's thread to have issued the copies; the stream waits for them.
+        mark->wait_issued();
+        mark->ops()->context_work_wait_event(x, mark->event());
+    });
+}
+
+void Context::stream_wait_xfer(pybind11::object stream) {
+    PROFILE_SCOPE_FMT("stream_wait_xfer(%s)", name_.c_str());
+    IAXL_CHECK(xfer_last_future_.valid(), "stream_wait_xfer: xfer_finish must be called first");
+    // event_ is recorded behind the transfers by this context's thread (xfer_finish), so the
+    // host must wait for the thread to get there before a stream can wait on it. With CUDA
+    // copies that wait is short: the thread only issues work and never waits for the GPU.
+    //
+    // A flag polled by the stream (cuStreamWaitValue) would let the thread signal later and
+    // spare the host even this wait, but such an ordering is invisible to CUDA (see the API
+    // docs): copies that the thread issued after the stream's wait were scheduled behind it
+    // in a shared hardware queue, which deadlocked under load. An event keeps the dependency
+    // visible to the scheduler.
+    xfer_last_future_.wait();
+    if (ops_->copy_wait) { // DSA copies are on no stream: only the host can wait for them
+        PROFILE_SCOPE_FMT("copy_wait(%s,stream=%llu)", name_.c_str(), stream_id_);
+        ops_->copy_wait(xctx_);
+    }
+    ops_->stream_wait_event(kv_xfer::extract_stream(stream), event_);
 }
 

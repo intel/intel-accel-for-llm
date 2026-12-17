@@ -121,7 +121,13 @@ static inline GpuEvent_t gpu_wait_stream_from_py(py::object cur_stream) {
     return wait_event;
 }
 
-#define USE_CUDA_MEMCPY_3D_BATCH 1
+// copy_chunks_batch backends, first set wins. A page is one run of bytes, so the plain batch
+// API is the default: 64 KiB pages ~21 GB/s vs ~13 GB/s with the 3D batch, 4 KiB 7.6 vs 1.4.
+// The 3D batch is kept for pages that become strided (rows of a wider tensor) or a CUDA
+// runtime without cudaMemcpyBatchAsync.
+#define USE_CUDA_MEMCPY_BATCH 1
+
+#define USE_CUDA_MEMCPY_3D_BATCH 0
 
 #define USE_CUDA_MEMCPY_2D 0
 
@@ -163,6 +169,18 @@ void event_destroy(event_t event) { gpu_event_destroy(static_cast<GpuEvent_t>(ev
 
 void event_synchronize(event_t event) { gpu_event_synchronize(static_cast<GpuEvent_t>(event)); }
 
+bool event_query(event_t event) {
+    cudaError_t err = cudaEventQuery(static_cast<GpuEvent_t>(event));
+    if (err == cudaErrorNotReady)
+        return false;
+    GPU_CHECK(err);
+    return true;
+}
+
+void stream_wait_event(stream_t stream, event_t event) {
+    gpu_stream_wait_event(static_cast<GpuStream_t>(stream), static_cast<GpuEvent_t>(event));
+}
+
 stream_t extract_stream(pybind11::object stream) { return gpu_extract_stream(stream); }
 
 event_t wait_stream_from_py(pybind11::object stream) { return gpu_wait_stream_from_py(stream); }
@@ -203,7 +221,14 @@ void context_record_event(context_t ctx, event_t event) {
 }
 
 void context_work_wait_event(context_t ctx, event_t event) {
-    gpu_stream_wait_event(as_ctx(ctx)->work_stream, static_cast<GpuEvent_t>(event));
+    XferContext *x = as_ctx(ctx);
+    gpu_set_device(x->device_index);
+    gpu_stream_wait_event(x->work_stream, static_cast<GpuEvent_t>(event));
+#if defined(DSA_SUPPORT)
+    // DSA copies do not run on work_stream, so the thread that submits them waits instead.
+    if (x->gpu_bar_base)
+        gpu_event_synchronize(static_cast<GpuEvent_t>(event));
+#endif
 }
 
 void context_cur_wait_event(context_t ctx, event_t event) {
@@ -251,20 +276,24 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
                 page_bytes / 1024.0, chunk_indices.size());
     });
 #if defined(DSA_SUPPORT)
-
-    if (dsa_copy_chunks_batch(x->gpu_bar_base, chunk_stride, page_bytes, h2d, chunk_indices,
-                              cpu_ptrs, x->dsa_ticket)) {
+    // IAXL_KV_XFER_FULL_DUPLEX: DSA does H2D while the GPU copy engine does D2H, so the two
+    // directions run concurrently instead of sharing the DSA engine.
+    const bool use_dsa = h2d || !envs.IAXL_KV_XFER_FULL_DUPLEX;
+    if (use_dsa && dsa_copy_chunks_batch(x->gpu_bar_base, chunk_stride, page_bytes, h2d,
+                                         chunk_indices, cpu_ptrs, x->dsa_ticket)) {
         static std::once_flag dsa_h2d_noted;
         static std::once_flag dsa_d2h_noted;
         std::call_once(h2d ? dsa_h2d_noted : dsa_d2h_noted, [direction] {
-            fprintf(stderr, "[kv_xfer] copy_chunks_batch %s: using Intel DSA backend\n",
-                    direction);
+            fprintf(stderr, "[kv_xfer] copy_chunks_batch %s: using Intel DSA backend%s\n",
+                    direction, envs.IAXL_KV_XFER_FULL_DUPLEX ? " (D2H via CUDA)" : "");
         });
         return;
     }
 #endif
 
-#if USE_CUDA_MEMCPY_3D_BATCH
+#if USE_CUDA_MEMCPY_BATCH
+    static const char *kCudaApi = "cudaMemcpyBatchAsync";
+#elif USE_CUDA_MEMCPY_3D_BATCH
     static const char *kCudaApi = "cudaMemcpy3DBatchAsync";
 #elif USE_CUDA_MEMCPY_2D
     static const char *kCudaApi = "cudaMemcpy2DAsync";
@@ -279,7 +308,29 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
     });
 
     GpuStream_t stream = x->work_stream;
-#if USE_CUDA_MEMCPY_3D_BATCH
+#if USE_CUDA_MEMCPY_BATCH
+
+    size_t num_chunks = chunk_indices.size();
+    std::vector<void *> dsts(num_chunks), srcs(num_chunks);
+    std::vector<size_t> sizes(num_chunks, static_cast<size_t>(page_bytes));
+    for (size_t i = 0; i < num_chunks; i++) {
+        void *gpu_ptr = gpu_base_ptr + chunk_indices[i] * chunk_stride;
+        dsts[i] = h2d ? gpu_ptr : cpu_ptrs[i];
+        srcs[i] = h2d ? cpu_ptrs[i] : gpu_ptr;
+    }
+    cudaMemcpyAttributes attrs = {};
+    attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t attrs_index = 0;
+#if CUDART_VERSION >= 13000
+    CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), num_chunks, &attrs,
+                                    &attrs_index, 1, stream));
+#else
+    size_t fail_index = SIZE_MAX;
+    CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), num_chunks, &attrs,
+                                    &attrs_index, 1, &fail_index, stream));
+#endif
+
+#elif USE_CUDA_MEMCPY_3D_BATCH
 
     size_t num_chunks = chunk_indices.size();
     std::vector<cudaMemcpy3DBatchOp> ops(num_chunks);
