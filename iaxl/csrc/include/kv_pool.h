@@ -130,7 +130,9 @@ inline constexpr char LABEL_SEP = ':';
 
 inline void validate_label_component(std::string_view component) {
     if (component.empty() || component == "." || component == ".." ||
-        component.find_first_of(":/\\") != std::string_view::npos) {
+        component.find(':') != std::string_view::npos ||
+        component.find('/') != std::string_view::npos ||
+        component.find('\\') != std::string_view::npos) {
         invalid_label(component);
     }
 }
