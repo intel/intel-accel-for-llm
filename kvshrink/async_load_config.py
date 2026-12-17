@@ -24,7 +24,7 @@ class AsyncLoadLayerConfig:
     def select(self, concurrency: int) -> int:
         """Return the layer count selected for the request concurrency.
 
-        A return value of zero selects synchronous loading for the request.
+        Zero means no hooked layers are prefetched; the load is still async.
         """
         if not self.enabled:
             return 0
@@ -142,9 +142,8 @@ def build_async_load_layer_config(
 
     if not async_enabled:
         logger.warning(
-            "Ignoring async load layer configuration because "
-            "KVSHRINK_VLLM_KV_ASYNC_LOAD_ENABLED=0 disables async "
-            "loading"
+            "KVSHRINK_VLLM_KV_ASYNC_LOAD_ENABLED=0 selects no hooked "
+            "layers for early prefetch; loads remain async"
         )
         return AsyncLoadLayerConfig(enabled=False)
 

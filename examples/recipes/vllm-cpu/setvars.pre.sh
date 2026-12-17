@@ -26,7 +26,7 @@
 
 # ---- Build / container (guide section 1) -----------------------------------
 export DEVICE=${DEVICE:-cpu}                                               # Build IAXL for vLLM CPU inference
-export IAXL_BASE_DOCKER_IMAGE=${IAXL_BASE_DOCKER_IMAGE:-vllm/vllm-openai-cpu:v0.29.0}
+export IAXL_BASE_DOCKER_IMAGE=${IAXL_BASE_DOCKER_IMAGE:-vllm/vllm-openai-cpu:v0.33.0}
 export IAXL_DEV_DOCKER_IMAGE=${IAXL_DEV_DOCKER_IMAGE:-vllm-iaxl-dev-cpu}  # Keep the CPU image apart from the GPU one
 export IAXL_LD_PRELOAD=${IAXL_LD_PRELOAD:-/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4:/opt/venv/lib/libiomp5.so} # CPU image ships libiomp5 in its venv
 export IAXL_QATLIB=${IAXL_QATLIB:-intree}                                  # In-tree QAT driver; unset for the out-of-tree QAT20 package
