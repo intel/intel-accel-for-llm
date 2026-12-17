@@ -88,8 +88,8 @@ class Context {
 
     // priority / bundle_id / sort_key go to TaskQueue::submit() of the decompression task.
     void unzip_from_mem(kv_pool::Mem &mem, const std::string &label, const std::string &tensor_key,
-                        const std::vector<std::string> &chunk_labels,
-                        const std::vector<int64_t> &chunk_indices,
+                        std::shared_ptr<const std::vector<std::string>> chunk_labels,
+                        std::shared_ptr<const std::vector<int64_t>> chunk_indices,
                         const std::vector<int64_t> &cpu_block_indices,
                         int priority = TaskQueue::PRIORITY_HIGH, uint64_t bundle_id = 0,
                         int64_t sort_key = -1);

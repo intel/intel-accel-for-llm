@@ -146,7 +146,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("cache"), py::arg("label"), py::arg("tensor_key"), py::arg("chunk_labels"),
              py::arg("cpu_block_indices"), py::arg("compress") = true,
              py::call_guard<py::gil_scoped_release>())
-        .def("unzip_from_mem", &Context::unzip_from_mem,
+        .def("unzip_from_mem",
+             [](Context &ctx, kv_pool::Mem &mem, const std::string &label,
+                const std::string &tensor_key, std::vector<std::string> chunk_labels,
+                std::vector<int64_t> chunk_indices, const std::vector<int64_t> &cpu_block_indices,
+                int priority, uint64_t bundle_id, int64_t sort_key) {
+                 auto shared_labels =
+                     std::make_shared<const std::vector<std::string>>(std::move(chunk_labels));
+                 auto shared_indices =
+                     std::make_shared<const std::vector<int64_t>>(std::move(chunk_indices));
+                 ctx.unzip_from_mem(mem, label, tensor_key, shared_labels, shared_indices,
+                                    cpu_block_indices, priority, bundle_id, sort_key);
+             },
              "Retrieve from cache, decompress into CPU pool blocks, and H2D transfer (async).\n"
              "priority: OMP-Main level 0..3 (0 = most urgent); bundle_id: for\n"
              "task_queue_set_bundles_priority(), sort_key: for task_queue_sort_priority_level()\n"
@@ -157,6 +168,35 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("priority") = static_cast<int>(TaskQueue::PRIORITY_HIGH),
              py::arg("bundle_id") = 0, py::arg("sort_key") = -1,
              py::call_guard<py::gil_scoped_release>())
+        .def_static(
+            "unzip_from_mem_batch",
+            [](kv_pool::Mem &mem, const std::string &label, const std::vector<Context *> &contexts,
+               std::vector<std::string> chunk_labels, std::vector<int64_t> chunk_indices,
+               const std::vector<const kv_pool::StagingAlloc *> &allocations,
+               const std::vector<int> &priorities, uint64_t bundle_id,
+               const std::vector<int64_t> &sort_keys) {
+                IAXL_CHECK(allocations.size() == contexts.size() &&
+                               priorities.size() == contexts.size() &&
+                               sort_keys.size() == contexts.size(),
+                           "unzip_from_mem_batch: contexts, allocations, priorities and sort_keys "
+                           "differ");
+                auto shared_labels =
+                    std::make_shared<const std::vector<std::string>>(std::move(chunk_labels));
+                auto shared_indices =
+                    std::make_shared<const std::vector<int64_t>>(std::move(chunk_indices));
+                for (size_t i = 0; i < contexts.size(); i++) {
+                    Context *ctx = contexts[i];
+                    const std::string &tensor_key = ctx->pool().name;
+                    const std::vector<int64_t> &cpu_block_indices =
+                        allocations[i] ? allocations[i]->indices : *shared_indices;
+                    ctx->unzip_from_mem(mem, label, tensor_key, shared_labels, shared_indices,
+                                        cpu_block_indices, priorities[i], bundle_id, sort_keys[i]);
+                }
+            },
+            "unzip_from_mem() for each context; allocations[i] is None when in place.",
+            py::arg("cache"), py::arg("label"), py::arg("contexts"), py::arg("chunk_labels"),
+            py::arg("chunk_indices"), py::arg("allocations"), py::arg("priorities"),
+            py::arg("bundle_id"), py::arg("sort_keys"), py::call_guard<py::gil_scoped_release>())
         .def("zip_wait", &Context::zip_wait, "Wait for zip_to_mem to complete",
              py::call_guard<py::gil_scoped_release>())
         .def("zip_is_complete", &Context::zip_is_complete,
