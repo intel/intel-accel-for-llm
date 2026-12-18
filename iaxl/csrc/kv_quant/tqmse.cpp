@@ -11,6 +11,10 @@
 // rotations run on at::native::cpublas::brgemm: the AMX kernel with a VNNI-packed P where the
 // CPU has it, else PyTorch's reference loop (slow; for tests and development machines).
 //
+// A page is processed in tiles of BM rows: the rotation of a tile lands in a per-thread fp32
+// scratch that stays in L1 and the per-row work (norm, bucketing, bit packing / unpacking,
+// bf16 rounding) runs on it with AVX-512, so the fp32 intermediates never round-trip memory.
+//
 // The codebook / rotation math follows kvzip's tq2 kernel (Beta Lloyd-Max on the sphere).
 
 #include "codec.h"
@@ -19,7 +23,10 @@
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/native/CPUBlas.h>
 
+#include <immintrin.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -208,12 +215,98 @@ struct Operand {
     }
 };
 
-// C[M, d] (fp32) = A[M, d] (bf16) @ B, in blocks of BM rows.
+// C[m, d] (fp32) = A[m, d] (bf16) @ B for one tile of m <= BM rows.
 void rotate(const at::BFloat16 *a, const Operand &b, float *c, int64_t m, int64_t d) {
-    for (int64_t m0 = 0; m0 < m; m0 += BM)
-        at::native::cpublas::brgemm(std::min(BM, m - m0), d, d, d, d, d, false, a + m0 * d,
-                                    b.data, c + m0 * d, b.vnni);
+    at::native::cpublas::brgemm(m, d, d, d, d, d, false, a, b.data, c, b.vnni);
 }
+
+// ---- AVX-512 row kernels (codec.cpp admits these codecs only on AVX-512 BW CPUs) ----
+
+// 16 fp32 -> 16 bf16 bit patterns, round to nearest even, NaN -> 0x7FC0 (float_to_bf16).
+__m256i bf16x16(__m512 x) {
+    const __m512i u = _mm512_castps_si512(x);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    __m512i r = _mm512_add_epi32(_mm512_add_epi32(u, _mm512_set1_epi32(0x7FFF)), lsb);
+    r = _mm512_srli_epi32(r, 16);
+    r = _mm512_mask_mov_epi32(r, _mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q), _mm512_set1_epi32(0x7FC0));
+    return _mm512_cvtepi32_epi16(r);
+}
+
+// The 16 `bits`-bit values of a chunk live in one 16*bits-bit little-endian word (2*bits
+// bytes); lane shifts of its two int64 halves, the value mask and the byte mask of the word.
+struct Chunk {
+    __m512i shift_lo, shift_hi, value_mask;
+    __mmask16 bytes;
+    int stride;
+
+    explicit Chunk(int bits)
+        : shift_lo(_mm512_mullo_epi64(_mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0), _mm512_set1_epi64(bits))),
+          shift_hi(_mm512_add_epi64(shift_lo, _mm512_set1_epi64(8 * bits))),
+          value_mask(_mm512_set1_epi64((1 << bits) - 1)), bytes((1u << (2 * bits)) - 1),
+          stride(2 * bits) {}
+
+    void pack(__m512i idx, uint8_t *out) const { // 16 int32 values -> the word
+        const __m512i lo = _mm512_sllv_epi64(_mm512_cvtepu32_epi64(_mm512_castsi512_si256(idx)), shift_lo);
+        const __m512i hi = _mm512_sllv_epi64(_mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64(idx, 1)), shift_hi);
+        const uint64_t word = _mm512_reduce_or_epi64(_mm512_or_si512(lo, hi));
+        _mm_mask_storeu_epi8(out, bytes, _mm_set_epi64x(0, word));
+    }
+
+    __m512i unpack(const uint8_t *in) const { // the word -> 16 int32 values
+        const __m512i word = _mm512_set1_epi64(_mm_cvtsi128_si64(_mm_maskz_loadu_epi8(bytes, in)));
+        const __m512i lo = _mm512_and_si512(_mm512_srlv_epi64(word, shift_lo), value_mask);
+        const __m512i hi = _mm512_and_si512(_mm512_srlv_epi64(word, shift_hi), value_mask);
+        return _mm512_inserti64x4(_mm512_castsi256_si512(_mm512_cvtepi64_epi32(lo)), _mm512_cvtepi64_epi32(hi), 1);
+    }
+};
+
+// One rotated row z[d] -> packed indices; returns |z|. Buckets by comparing z against the
+// boundaries scaled by |z| (same order as y = z / |z| against them, without the division).
+float encode_row(const float *z, int64_t d, const float *bnd, int nbnd, const Chunk &chunk, uint8_t *out) {
+    __m512 acc = _mm512_setzero_ps();
+    for (int64_t c = 0; c < d; c += 16) {
+        const __m512 v = _mm512_loadu_ps(z + c);
+        acc = _mm512_fmadd_ps(v, v, acc);
+    }
+    const float norm = std::sqrt(_mm512_reduce_add_ps(acc));
+    __m512 scaled[15];
+    for (int k = 0; k < nbnd; k++)
+        scaled[k] = _mm512_set1_ps(bnd[k] * norm);
+    const __m512i one = _mm512_set1_epi32(1);
+    for (int64_t c = 0; c < d; c += 16) {
+        const __m512 v = _mm512_loadu_ps(z + c);
+        __m512i idx = _mm512_setzero_si512();
+        for (int k = 0; k < nbnd; k++)
+            idx = _mm512_mask_add_epi32(idx, _mm512_cmp_ps_mask(v, scaled[k], _CMP_GT_OQ), idx, one);
+        chunk.pack(idx, out + (c / 16) * chunk.stride);
+    }
+    return norm;
+}
+
+// Packed indices + norm -> w[d] = bf16(norm * centroid[idx]); `cent` holds the <= 16 centroids.
+void decode_row(const uint8_t *in, float norm, int64_t d, const Chunk &chunk, __m512 cent, uint16_t *w) {
+    const __m512 scale = _mm512_set1_ps(norm);
+    for (int64_t c = 0; c < d; c += 16) {
+        const __m512i idx = chunk.unpack(in + (c / 16) * chunk.stride);
+        const __m512 v = _mm512_mul_ps(scale, _mm512_permutexvar_ps(idx, cent));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(w + c), bf16x16(v));
+    }
+}
+
+// Per-thread tile scratch: BM rows of fp32 (the rotation output) and of bf16 (decode input).
+struct Scratch {
+    std::vector<float> f32;
+    std::vector<uint16_t> bf16;
+
+    static Scratch &of(int64_t d) {
+        static thread_local Scratch s;
+        if (s.f32.size() < static_cast<size_t>(BM * d)) {
+            s.f32.resize(BM * d);
+            s.bf16.resize(BM * d);
+        }
+        return s;
+    }
+};
 
 // Codebook and rotation per (head_dim, bits), computed once per process.
 struct Params {
@@ -260,67 +353,65 @@ class TqMseCodec final : public Codec {
 
     void encode(const uint8_t *src_base, size_t src_stride, uint8_t *dst_base, size_t dst_stride,
                 const int64_t *ids, size_t n) const override {
-        parallel::parallel_for(n, [&](size_t i) {
-            // Scratch and the AMX tile release are per page: both are cheap next to the rotation.
-            std::vector<float> z(rows_ * d_), y(d_);
-            std::vector<uint8_t> idx(d_);
-            encode_page(src_base + ids[i] * src_stride, dst_base + ids[i] * dst_stride, z.data(),
-                        y.data(), idx.data());
-            at::native::cpublas::brgemm_release(params_.encode_b.vnni);
+        for_pages(n, params_.encode_b.vnni, [&](size_t i) {
+            encode_page(src_base + ids[i] * src_stride, dst_base + ids[i] * dst_stride);
         });
     }
 
     void decode(const uint8_t *quant_base, size_t quant_stride, uint8_t *out_base,
                 size_t out_stride, const int64_t *ids, size_t n) const override {
-        parallel::parallel_for(n, [&](size_t i) {
-            std::vector<at::BFloat16> w(rows_ * d_);
-            std::vector<float> xhat(rows_ * d_);
-            std::vector<uint8_t> idx(d_);
-            decode_page(quant_base + ids[i] * quant_stride, out_base + ids[i] * out_stride, w.data(),
-                        xhat.data(), idx.data());
-            at::native::cpublas::brgemm_release(params_.decode_b.vnni);
+        for_pages(n, params_.decode_b.vnni, [&](size_t i) {
+            decode_page(quant_base + ids[i] * quant_stride, out_base + ids[i] * out_stride);
         });
     }
 
   private:
-    void encode_page(const uint8_t *page, uint8_t *out, float *z, float *y, uint8_t *idx) const {
-        rotate(reinterpret_cast<const at::BFloat16 *>(page), params_.encode_b, z, rows_, d_);
+    // parallel_for over pages, with each thread releasing its AMX tile config once at the end.
+    template <class Body> static void for_pages(size_t n, bool vnni, Body &&body) {
+        std::atomic<size_t> next{0};
+        const int threads = static_cast<int>(std::min<size_t>(n, envs.IAXL_OMP_THREAD_NUM));
+        parallel::run_threads(threads, [&](int) {
+            for (size_t i = next++; i < n; i = next++)
+                body(i);
+            at::native::cpublas::brgemm_release(vnni);
+        });
+    }
+
+    void encode_page(const uint8_t *page, uint8_t *out) const {
+        float *z = Scratch::of(d_).f32.data();
+        const auto *x = reinterpret_cast<const at::BFloat16 *>(page);
         const float *bnd = params_.boundaries.data();
         const int nbnd = static_cast<int>(params_.boundaries.size());
         auto *norms = reinterpret_cast<uint16_t *>(out + rows_ * idx_bytes_);
-        for (int64_t r = 0; r < rows_; r++) {
-            const float *zr = z + r * d_;
-            float sum = 0.f;
-            for (int64_t c = 0; c < d_; c++)
-                sum += zr[c] * zr[c];
-            const float norm = std::sqrt(sum), inv = norm > 0.f ? 1.f / norm : 0.f;
-            for (int64_t c = 0; c < d_; c++)
-                y[c] = zr[c] * inv;
-            // idx = number of boundaries below y: the loops vectorize over c.
-            std::fill_n(idx, d_, uint8_t{0});
-            for (int k = 0; k < nbnd; k++)
-                for (int64_t c = 0; c < d_; c++)
-                    idx[c] += y[c] > bnd[k];
-            pack_bits(idx, d_, bits_, out + r * idx_bytes_);
-            norms[r] = float_to_bf16(norm);
+        const Chunk chunk(bits_);
+        for (int64_t m0 = 0; m0 < rows_; m0 += BM) {
+            const int64_t m = std::min(BM, rows_ - m0);
+            rotate(x + m0 * d_, params_.encode_b, z, m, d_);
+            for (int64_t r = 0; r < m; r++)
+                norms[m0 + r] = float_to_bf16(
+                    encode_row(z + r * d_, d_, bnd, nbnd, chunk, out + (m0 + r) * idx_bytes_));
         }
         std::memset(out + payload_bytes_, 0, quant_bytes() - payload_bytes_);
     }
 
-    void decode_page(const uint8_t *quant, uint8_t *out, at::BFloat16 *w, float *xhat,
-                     uint8_t *idx) const {
-        const float *cent = params_.centroids.data();
+    void decode_page(const uint8_t *quant, uint8_t *out) const {
+        Scratch &s = Scratch::of(d_);
+        uint16_t *w = s.bf16.data();
+        float *xhat = s.f32.data();
         const auto *norms = reinterpret_cast<const uint16_t *>(quant + rows_ * idx_bytes_);
-        for (int64_t r = 0; r < rows_; r++) {
-            unpack_bits(quant + r * idx_bytes_, d_, bits_, idx);
-            const float norm = bf16_to_float(norms[r]);
-            for (int64_t c = 0; c < d_; c++) // the same fp32 product the GPU decoder rounds
-                w[r * d_ + c] = at::BFloat16(norm * cent[idx[c]]);
-        }
-        rotate(w, params_.decode_b, xhat, rows_, d_);
+        const Chunk chunk(bits_);
+        const __m512 cent = _mm512_maskz_loadu_ps(static_cast<__mmask16>((1u << (1 << bits_)) - 1),
+                                                  params_.centroids.data());
         auto *o = reinterpret_cast<uint16_t *>(out);
-        for (int64_t i = 0; i < rows_ * d_; i++)
-            o[i] = float_to_bf16(xhat[i]);
+        for (int64_t m0 = 0; m0 < rows_; m0 += BM) {
+            const int64_t m = std::min(BM, rows_ - m0);
+            for (int64_t r = 0; r < m; r++) // the same fp32 product the GPU decoder rounds
+                decode_row(quant + (m0 + r) * idx_bytes_, bf16_to_float(norms[m0 + r]), d_, chunk, cent,
+                           w + r * d_);
+            rotate(reinterpret_cast<const at::BFloat16 *>(w), params_.decode_b, xhat, m, d_);
+            for (int64_t i = 0; i < m * d_; i += 16)
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(o + m0 * d_ + i), bf16x16(_mm512_loadu_ps(xhat + i)));
+        }
     }
 
     const int bits_;
