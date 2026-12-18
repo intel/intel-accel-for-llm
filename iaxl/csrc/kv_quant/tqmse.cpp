@@ -188,11 +188,18 @@ struct Operand {
     static Operand of(const at::Tensor &b_rows) { // [K, N] bf16 contiguous
         Operand op;
         const int64_t k = b_rows.size(0), n = b_rows.size(1);
-        op.vnni = at::native::cpublas::could_pack(at::kBFloat16);
+        // cpublas::pack (oneDNN transform) only accepts ld_out in {16,32,48,64}; the AMX
+        // brgemm just wants VNNI2 ([K/2, N, 2]) with ld_b = N, which is a plain interleave.
+        op.vnni = k % 2 == 0 && at::native::cpublas::could_pack(at::kBFloat16);
         if (op.vnni) {
             op.tensor = at::empty_like(b_rows);
-            at::native::cpublas::pack(k, n, n, n, at::kBFloat16, at::kBFloat16,
-                                      b_rows.data_ptr(), op.tensor.data_ptr());
+            const auto *src = b_rows.data_ptr<at::BFloat16>();
+            auto *dst = op.tensor.data_ptr<at::BFloat16>();
+            for (int64_t r = 0; r < k; r += 2)
+                for (int64_t c = 0; c < n; c++) {
+                    dst[r * n + c * 2] = src[r * n + c];
+                    dst[r * n + c * 2 + 1] = src[(r + 1) * n + c];
+                }
         } else {
             op.tensor = b_rows;
         }
