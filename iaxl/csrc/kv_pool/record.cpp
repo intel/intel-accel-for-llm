@@ -15,8 +15,6 @@
 #include <list>
 #include <mutex>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include <sqlite3.h>
@@ -103,6 +101,13 @@ class Record::Impl {
         const char *insert_sql =
             "INSERT OR REPLACE INTO chunks (chunk_label, last_access, persisted) VALUES (?, ?, 0)";
         SQLITE_CHECK(sqlite3_prepare_v2(db_, insert_sql, -1, &stmt_, nullptr));
+        SQLITE_CHECK(sqlite3_prepare_v2(db_,
+                                        "UPDATE chunks SET last_access = ? WHERE chunk_label = ?",
+                                        -1, &touch_stmt_, nullptr));
+        SQLITE_CHECK(sqlite3_prepare_v2(db_, "SELECT 1 FROM chunks WHERE chunk_label = ?", -1,
+                                        &has_stmt_, nullptr));
+        SQLITE_CHECK(sqlite3_prepare_v2(db_, "SELECT persisted FROM chunks WHERE chunk_label = ?",
+                                        -1, &is_persisted_stmt_, nullptr));
 
         queue_.init();
     }
@@ -138,25 +143,8 @@ class Record::Impl {
 
     // Async like submit(); rows that do not exist are left alone.
     void touch(const std::string &label, const std::vector<std::string> &chunk_labels) {
-        if (chunk_labels.empty())
-            return;
         std::lock_guard<std::mutex> lock(operation_mutex_);
-        auto future = queue_.submit([this, group_keys = make_group_keys(label, chunk_labels)]() {
-            const double now = now_seconds();
-            sqlite3_stmt *stmt = nullptr;
-            SQLITE_CHECK(sqlite3_prepare_v2(
-                db_, "UPDATE chunks SET last_access = ? WHERE chunk_label = ?", -1, &stmt, nullptr));
-            SQLITE_CHECK(sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr));
-            for (size_t j = 0; j < group_keys.size(); j++) {
-                sqlite3_reset(stmt);
-                sqlite3_bind_double(stmt, 1, now + j * kRowStep);
-                sqlite3_bind_text(stmt, 2, group_keys[j].c_str(), -1, SQLITE_TRANSIENT);
-                SQLITE_CHECK_DONE(sqlite3_step(stmt));
-            }
-            SQLITE_CHECK(sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr));
-            sqlite3_finalize(stmt);
-        });
-        track_future_locked(std::move(future));
+        touch_locked(make_group_keys(label, chunk_labels));
     }
 
     // Rows with last_access > after are DDR-resident; returns the evicted group keys and the new cut.
@@ -291,46 +279,15 @@ class Record::Impl {
         assert(db_ && "[Record] db_ must not be null");
 
         std::vector<bool> results(chunk_labels.size(), false);
-        std::unordered_map<std::string, bool> persisted_status;
-        persisted_status.reserve(chunk_labels.size());
-
-        constexpr size_t batch_size = 900;
-        for (size_t i = 0; i < chunk_labels.size(); i += batch_size) {
-            size_t end = std::min(i + batch_size, chunk_labels.size());
-            size_t count = end - i;
-
-            std::string query = "SELECT chunk_label, persisted FROM chunks WHERE chunk_label IN (";
-            for (size_t j = 0; j < count; j++) {
-                if (j > 0)
-                    query += ',';
-                query += '?';
-            }
-            query += ')';
-
-            sqlite3_stmt *select_stmt = nullptr;
-            SQLITE_CHECK(sqlite3_prepare_v2(db_, query.c_str(), -1, &select_stmt, nullptr));
-
-            for (size_t j = 0; j < count; j++) {
-                sqlite3_bind_text(select_stmt, j + 1, chunk_labels[i + j].c_str(), -1,
-                                  SQLITE_TRANSIENT);
-            }
-
-            while (sqlite3_step(select_stmt) == SQLITE_ROW) {
-                const char *label = (const char *)sqlite3_column_text(select_stmt, 0);
-                int persisted = sqlite3_column_int(select_stmt, 1);
-                if (label) {
-                    persisted_status[label] = (persisted == 1);
-                }
-            }
-            sqlite3_finalize(select_stmt);
+        SQLITE_CHECK(sqlite3_exec(db_, "BEGIN", nullptr, nullptr, nullptr));
+        for (size_t i = 0; i < chunk_labels.size(); i++) {
+            sqlite3_reset(is_persisted_stmt_);
+            sqlite3_bind_text(is_persisted_stmt_, 1, chunk_labels[i].c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(is_persisted_stmt_) == SQLITE_ROW)
+                results[i] = sqlite3_column_int(is_persisted_stmt_, 0) == 1;
         }
-
-        for (size_t i = 0; i < chunk_labels.size(); ++i) {
-            auto it = persisted_status.find(chunk_labels[i]);
-            if (it != persisted_status.end()) {
-                results[i] = it->second;
-            }
-        }
+        sqlite3_reset(is_persisted_stmt_);
+        SQLITE_CHECK(sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr));
 
         return results;
     }
@@ -349,43 +306,19 @@ class Record::Impl {
         auto group_keys = make_group_keys(label, chunk_labels);
 
         std::vector<bool> results(chunk_labels.size(), false);
-        constexpr size_t batch_size = 900;
-
-        for (size_t i = 0; i < group_keys.size(); i += batch_size) {
-            size_t end = std::min(i + batch_size, group_keys.size());
-            size_t count = end - i;
-
-            std::string query = "SELECT chunk_label FROM chunks WHERE chunk_label IN (";
-            for (size_t j = 0; j < count; j++) {
-                if (j > 0)
-                    query += ',';
-                query += '?';
-            }
-            query += ')';
-
-            sqlite3_stmt *select_stmt = nullptr;
-            int rc = sqlite3_prepare_v2(db_, query.c_str(), -1, &select_stmt, nullptr);
-            assert(rc == SQLITE_OK && "[Record] has() prepare failed");
-            (void)rc;
-
-            for (size_t j = 0; j < count; j++) {
-                sqlite3_bind_text(select_stmt, j + 1, group_keys[i + j].c_str(), -1,
-                                  SQLITE_TRANSIENT);
-            }
-
-            std::unordered_set<std::string> exists_set;
-            exists_set.reserve(count);
-            while (sqlite3_step(select_stmt) == SQLITE_ROW) {
-                const char *text = (const char *)sqlite3_column_text(select_stmt, 0);
-                if (text)
-                    exists_set.insert(text);
-            }
-            sqlite3_finalize(select_stmt);
-
-            for (size_t j = 0; j < count; j++) {
-                results[i + j] = exists_set.count(group_keys[i + j]) > 0;
+        std::vector<std::string> existing_keys;
+        SQLITE_CHECK(sqlite3_exec(db_, "BEGIN", nullptr, nullptr, nullptr));
+        for (size_t i = 0; i < group_keys.size(); i++) {
+            sqlite3_reset(has_stmt_);
+            sqlite3_bind_text(has_stmt_, 1, group_keys[i].c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(has_stmt_) == SQLITE_ROW) {
+                results[i] = true;
+                existing_keys.push_back(std::move(group_keys[i]));
             }
         }
+        sqlite3_reset(has_stmt_);
+        SQLITE_CHECK(sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr));
+        touch_locked(std::move(existing_keys));
 
         return results;
     }
@@ -402,6 +335,9 @@ class Record::Impl {
             sqlite3_finalize(stmt_);
             stmt_ = nullptr;
         }
+        sqlite3_finalize(touch_stmt_);
+        sqlite3_finalize(has_stmt_);
+        sqlite3_finalize(is_persisted_stmt_);
 
         if (db_) {
             sqlite3_close(db_);
@@ -455,9 +391,29 @@ class Record::Impl {
             std::rethrow_exception(first_error);
     }
 
+    void touch_locked(std::vector<std::string> group_keys) {
+        if (group_keys.empty())
+            return;
+        auto future = queue_.submit([this, group_keys = std::move(group_keys)]() {
+            const double now = now_seconds();
+            SQLITE_CHECK(sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr));
+            for (size_t j = 0; j < group_keys.size(); j++) {
+                sqlite3_reset(touch_stmt_);
+                sqlite3_bind_double(touch_stmt_, 1, now + j * kRowStep);
+                sqlite3_bind_text(touch_stmt_, 2, group_keys[j].c_str(), -1, SQLITE_TRANSIENT);
+                SQLITE_CHECK_DONE(sqlite3_step(touch_stmt_));
+            }
+            SQLITE_CHECK(sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr));
+        });
+        track_future_locked(std::move(future));
+    }
+
     std::string sqlite_path_;
     sqlite3 *db_;
     sqlite3_stmt *stmt_;
+    sqlite3_stmt *touch_stmt_ = nullptr;
+    sqlite3_stmt *has_stmt_ = nullptr;
+    sqlite3_stmt *is_persisted_stmt_ = nullptr;
     TaskQueue queue_;
 
     mutable std::mutex operation_mutex_;

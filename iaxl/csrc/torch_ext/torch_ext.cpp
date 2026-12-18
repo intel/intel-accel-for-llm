@@ -626,8 +626,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                 py::gil_scoped_release release;
                 return self.has(label, chunk_labels);
             },
-            "Check if chunk groups exist in SQLite (syncs pending writes first).\n"
-            "Returns one bool per chunk_label.",
+            "Check if chunk groups exist in SQLite (syncs pending writes first) and refresh the\n"
+            "last_access of the existing ones (async). Returns one bool per chunk_label.",
             py::arg("label"), py::arg("chunk_labels"))
         .def(
             "mark_persisted",
