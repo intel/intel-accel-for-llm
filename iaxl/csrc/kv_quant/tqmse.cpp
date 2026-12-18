@@ -8,8 +8,9 @@
 // with P a Haar-random rotation shared by encoder and decoder (fixed seed), so the rotated
 // coordinates are near-Gaussian whatever the model and one codebook fits all. The decoder
 // rebuilds w[c] = norm * centroid[idx[c]] in bf16 and rotates back: xhat = w @ P. Both
-// rotations run on at::native::cpublas::brgemm: the AMX kernel with a VNNI-packed P where the
-// CPU has it, else PyTorch's reference loop (slow; for tests and development machines).
+// rotations run on at::native::cpublas::brgemm: the oneDNN AMX ukernel with a VNNI-packed P
+// where the CPU has AMX, else torch falls back to MKL cblas_gemm_bf16bf16f32 (AVX-512 fp32
+// FMAs, roughly 2x slower per page; see the ONEDNN_MAX_CPU_ISA numbers in the commit log).
 //
 // A page is processed in tiles of BM rows: the rotation of a tile lands in a per-thread fp32
 // scratch that stays in L1 and the per-row work (norm, bucketing, bit packing / unpacking,
@@ -332,7 +333,7 @@ const Params &params(int64_t d, int bits) {
             static std::once_flag warned;
             std::call_once(warned, [] {
                 fprintf(stderr, "[iaxl] kv_quant tqmse: no AMX bf16 on this CPU, the rotation "
-                                "runs on PyTorch's reference brgemm (slow, fine for tests)\n");
+                                "runs on MKL bf16 gemm (about 2x slower)\n");
             });
         }
     }
