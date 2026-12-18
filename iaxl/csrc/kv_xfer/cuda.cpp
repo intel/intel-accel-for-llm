@@ -223,6 +223,10 @@ void context_work_wait_cur(context_t ctx) {
 
 void context_sync_cur(context_t ctx) { gpu_stream_synchronize(as_ctx(ctx)->cur_stream); }
 
+void context_record_cur_event(context_t ctx, event_t event) {
+    gpu_event_record(static_cast<GpuEvent_t>(event), as_ctx(ctx)->cur_stream);
+}
+
 void copy_chunk(context_t ctx, char *cpu_base, int64_t chunk_index, bool h2d) {
     XferContext *x = as_ctx(ctx);
     gpu_set_device(x->device_index);

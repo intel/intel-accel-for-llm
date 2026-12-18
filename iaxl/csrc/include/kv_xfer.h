@@ -41,6 +41,9 @@ void context_work_wait_event(context_t ctx, event_t event);
 void context_cur_wait_event(context_t ctx, event_t event);
 void context_work_wait_cur(context_t ctx);
 void context_sync_cur(context_t ctx);
+#if defined(CUDA_SUPPORT)
+void context_record_cur_event(context_t ctx, event_t event);
+#endif
 
 #if defined(CUDA_SUPPORT) && defined(DSA_SUPPORT)
 
@@ -79,6 +82,8 @@ struct Ops {
     void (*context_sync_cur)(context_t);
     // Waits for copies that complete outside the stream/event (DSA); nullptr if not needed.
     void (*copy_wait)(context_t);
+    // Non-blocking context_sync_cur: records an event on cur_stream; nullptr if not supported.
+    void (*context_record_cur_event)(context_t, event_t);
 };
 
 inline const Ops &gpu_ops() {
@@ -88,9 +93,9 @@ inline const Ops &gpu_ops() {
                          context_work_wait_event, context_cur_wait_event, context_work_wait_cur,
                          context_sync_cur,
 #if defined(CUDA_SUPPORT) && defined(DSA_SUPPORT)
-                         dsa_copy_wait
+                         dsa_copy_wait,         context_record_cur_event
 #else
-                         nullptr
+                         nullptr,               nullptr
 #endif
     };
     return ops;

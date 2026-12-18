@@ -121,8 +121,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             py::arg("work_stream") = py::none())
         .def("xfer_wait_cur_stream", &Context::xfer_wait_cur_stream,
              "Make work_stream wait for cur_stream's pending work (GPU-side, async).\n"
-             "sync_cur_stream: if True, additionally CPU-blocking wait until cur_stream's\n"
-             "  pending work completes (default False).",
+             "sync_cur_stream: if True, additionally wait on the CPU side until cur_stream's\n"
+             "  pending work completes: on the transfer thread (CUDA), else blocking the caller.",
              py::arg("sync_cur_stream") = false, py::call_guard<py::gil_scoped_release>())
         .def("xfer_wait_stream",
              static_cast<bool (Context::*)(py::object)>(&Context::xfer_wait_stream),
