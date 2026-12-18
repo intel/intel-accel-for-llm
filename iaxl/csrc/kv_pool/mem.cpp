@@ -8,6 +8,7 @@
 #include "task_queue.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -265,6 +266,7 @@ class Mem::Impl {
         std::vector<StringMap<SubEntry>> detached;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            recent_groups_.fill(nullptr);
             for (const auto &group_key : group_keys) {
                 auto it = cache_.find(group_key);
                 if (it == cache_.end())
@@ -336,6 +338,7 @@ class Mem::Impl {
         const size_t prefix = group_key.size();
 
         std::vector<size_t> miss_indices;
+        recent_position_ = 0;
         for (size_t i = 0; i < chunk_ids.size(); ++i) {
             validate_label_component(chunk_ids[i]);
             group_key.resize(prefix);
@@ -552,6 +555,7 @@ class Mem::Impl {
     size_t remove(const std::string &key) {
         wait_deletion_guard();
         std::lock_guard<std::mutex> lock(mutex_);
+        recent_groups_.fill(nullptr);
         return remove_unlocked(key);
     }
 
@@ -618,6 +622,7 @@ class Mem::Impl {
 
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
+        recent_groups_.fill(nullptr);
         cache_.clear();
         current_bytes_ = 0;
         total_entries_ = 0;
@@ -741,9 +746,16 @@ class Mem::Impl {
 
     std::pair<const char *, size_t> get_one_unlocked(std::string_view group_key_sv,
                                                      std::string_view tensor_key_sv, double now) {
-        auto it = cache_.find(group_key_sv);
-        if (it != cache_.end()) {
-            EntryGroup &group = it->second;
+        const size_t slot = recent_position_ % kRecentGroups;
+        recent_position_++;
+        EntryGroup *found = recent_groups_[slot];
+        if (!found || *found->group_key_ptr != group_key_sv) {
+            auto it = cache_.find(group_key_sv);
+            found = it != cache_.end() ? &it->second : nullptr;
+            recent_groups_[slot] = found;
+        }
+        if (found) {
+            EntryGroup &group = *found;
             SubEntry *sub = group.find(tensor_key_sv);
             if (sub && sub->data) {
                 group.last_access = now;
@@ -851,6 +863,7 @@ class Mem::Impl {
             record_->remove(unpersisted_groups_to_remove);
         }
 
+        recent_groups_.fill(nullptr);
         for (const auto &full_label : unique_full_labels) {
             remove_unlocked(full_label);
         }
@@ -865,6 +878,7 @@ class Mem::Impl {
 
     size_t evict_unlocked(size_t target_bytes) {
         size_t evicted = 0;
+        recent_groups_.fill(nullptr);
         while (current_bytes_ > target_bytes && lru_head_.lru_next != &lru_head_) {
             EntryGroup *oldest = lru_head_.lru_next;
             size_t bytes = oldest->total_bytes();
@@ -919,6 +933,9 @@ class Mem::Impl {
     }
 
     StringMap<EntryGroup> cache_;
+    static constexpr size_t kRecentGroups = 65536;
+    std::array<EntryGroup *, kRecentGroups> recent_groups_{};
+    size_t recent_position_ = 0;
 
     EntryGroup lru_head_;
     EntryGroup unpersisted_head_;

@@ -84,6 +84,17 @@ bool Context::xfer_is_complete() {
 void Context::xfer_wait_cur_stream(bool sync_cur_stream) {
     if (ops_->context_same_stream(xctx_) && !sync_cur_stream)
         return;
+    if (sync_cur_stream && ops_->context_record_cur_event) {
+        auto ops = ops_;
+        kv_xfer::event_t cur_event = ops->event_acquire();
+        ops->context_record_cur_event(xctx_, cur_event);
+        queue_->submit([ops, cur_event]() {
+            PROFILE_SCOPE("sync_cur_stream");
+            ops->event_synchronize(cur_event);
+            ops->event_release(cur_event);
+        });
+        return;
+    }
     if (sync_cur_stream) {
         PROFILE_SCOPE("sync_cur_stream");
 

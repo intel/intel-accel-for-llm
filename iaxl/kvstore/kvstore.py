@@ -332,9 +332,6 @@ class KVStoreLocal:
                 keys = {f"{label}:{h}" for h in block_hashs}  # group keys, as Record.evict returns
                 self._evict_cond.wait_for(lambda: self._evicting.isdisjoint(keys))
             results = self.tensorzip.has(label=label, chunk_labels=block_hashs)
-            if self.has_only_mode:
-                # Every hit, including those past the truncation point that the connector re-saves.
-                self.tensorzip.record.touch(label, block_hashs)
         if not truncate:
             return results
 

@@ -348,6 +348,10 @@ class KVFlow:
 
         results = {}
         num_chunks = len(chunk_indices)
+        contexts: List[Context] = []
+        allocations: List[Optional[StagingAlloc]] = []
+        priority_list: List[int] = []
+        sort_key_list: List[int] = []
 
         first_tensor = True
         for tensor_key in tensor_keys:
@@ -358,21 +362,26 @@ class KVFlow:
                 if stream_sync_on_get and self.device_type is not None:
                     ctx.xfer_wait_cur_stream()
                 first_tensor = False
-            allocation = None if self._in_place else self._allocate(num_chunks, tensor_key)
-            blocks = chunk_indices if self._in_place else allocation.indices
+            allocation = None
+            if not self._in_place:
+                page_bytes = _iqt.get_kv_pool(tensor_key).page_bytes
+                allocation = self.chunk_pool.allocate(num_chunks, page_bytes)
+                if allocation is None:
+                    Context.unzip_from_mem_batch(
+                        self.mem, label, contexts, chunk_labels, chunk_indices, allocations,
+                        priority_list, bundle_id, sort_key_list,
+                    )
+                    contexts = []
+                    allocations = []
+                    priority_list = []
+                    sort_key_list = []
+                    allocation = self._allocate(num_chunks, tensor_key)
             priority = 0 if priorities is None else priorities[tensor_key]
             sort_key = -1 if sort_keys is None else sort_keys[tensor_key]
-            ctx.unzip_from_mem(
-                self.mem,
-                label,
-                tensor_key,
-                chunk_labels,
-                chunk_indices,
-                blocks,
-                priority=priority,
-                bundle_id=bundle_id,
-                sort_key=sort_key,
-            )
+            contexts.append(ctx)
+            allocations.append(allocation)
+            priority_list.append(priority)
+            sort_key_list.append(sort_key)
 
             results[tensor_key] = task = Task(
                 ctx=ctx,
@@ -384,6 +393,10 @@ class KVFlow:
             if not self._in_place:
                 self._pending_gets[id(task)] = task
 
+        Context.unzip_from_mem_batch(
+            self.mem, label, contexts, chunk_labels, chunk_indices, allocations,
+            priority_list, bundle_id, sort_key_list,
+        )
         return results
 
     def set_bundles_priority(self, bundle_ids: List[int], priority: int) -> int:
