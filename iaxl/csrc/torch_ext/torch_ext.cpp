@@ -268,24 +268,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             return iaxl::kv_quant::codec_by_name(codec, page_bytes, head_dim, elem_size)->quant_bytes();
         },
         "Bytes of a quantized page of `codec` for pages of page_bytes holding head_dim vectors\n"
-        "of elem_size bytes; raises ValueError for an unknown codec or an unsupported geometry",
+        "of elem_size bytes (2: bf16, 1: fp8 e4m3); raises ValueError for an unknown codec or an\n"
+        "unsupported geometry",
         py::arg("codec"), py::arg("page_bytes"), py::arg("head_dim"), py::arg("elem_size"));
     m.def(
         "kv_quant_encode",
-        [](const std::string &codec, const torch::Tensor &pages, torch::Tensor out, int head_dim) {
-            auto c = iaxl::kv_quant::codec_by_name(codec, pages.size(1), head_dim, 2);
+        [](const std::string &codec, const torch::Tensor &pages, torch::Tensor out, int head_dim, int elem_size) {
+            auto c = iaxl::kv_quant::codec_by_name(codec, pages.size(1), head_dim, elem_size);
             const uint8_t *src = page_rows(pages, c->page_bytes(), "pages");
             uint8_t *dst = page_rows(out, c->quant_bytes(), "out");
             const auto ids = iota(pages.size(0));
             py::gil_scoped_release release;
             c->encode(src, c->page_bytes(), dst, c->quant_bytes(), ids.data(), ids.size());
         },
-        "Encode (n, page_bytes) uint8 CPU rows of bf16 vectors into out (n, quant_bytes)",
-        py::arg("codec"), py::arg("pages"), py::arg("out"), py::arg("head_dim"));
+        "Encode (n, page_bytes) uint8 CPU rows of bf16 / fp8 vectors into out (n, quant_bytes)",
+        py::arg("codec"), py::arg("pages"), py::arg("out"), py::arg("head_dim"), py::arg("elem_size") = 2);
     m.def(
         "kv_quant_decode",
-        [](const std::string &codec, const torch::Tensor &quant, torch::Tensor out, int head_dim) {
-            auto c = iaxl::kv_quant::codec_by_name(codec, out.size(1), head_dim, 2);
+        [](const std::string &codec, const torch::Tensor &quant, torch::Tensor out, int head_dim, int elem_size) {
+            auto c = iaxl::kv_quant::codec_by_name(codec, out.size(1), head_dim, elem_size);
             const uint8_t *src = page_rows(quant, c->quant_bytes(), "quant");
             uint8_t *dst = page_rows(out, c->page_bytes(), "out");
             const auto ids = iota(quant.size(0));
@@ -293,8 +294,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             c->decode(src, c->quant_bytes(), dst, c->page_bytes(), ids.data(), ids.size());
         },
         "Decode (n, quant_bytes) uint8 CPU rows into out (n, page_bytes): the CPU twin of the\n"
-        "GPU decoder (same math, <= 1 bf16 ulp apart)",
-        py::arg("codec"), py::arg("quant"), py::arg("out"), py::arg("head_dim"));
+        "GPU decoder (same math, <= 1 ulp of the element type apart)",
+        py::arg("codec"), py::arg("quant"), py::arg("out"), py::arg("head_dim"), py::arg("elem_size") = 2);
     m.def(
         "kv_quant_tqmse_params",
         [](int head_dim, int bits) {

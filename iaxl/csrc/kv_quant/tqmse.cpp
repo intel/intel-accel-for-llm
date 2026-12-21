@@ -15,6 +15,8 @@
 // A page is processed in tiles of BM rows: the rotation of a tile lands in a per-thread fp32
 // scratch that stays in L1 and the per-row work (norm, bucketing, bit packing / unpacking,
 // bf16 rounding) runs on it with AVX-512, so the fp32 intermediates never round-trip memory.
+// fp8 pages are widened to bf16 (exact) into the scratch before the rotation and narrowed
+// from fp32 after it; the quantized page is the same either way.
 //
 // The codebook / rotation math follows kvzip's tq2 kernel (Beta Lloyd-Max on the sphere).
 
@@ -37,6 +39,7 @@
 
 #include "bits.h"
 #include "parallel.h"
+#include "simd.h"
 
 namespace iaxl::kv_quant {
 namespace {
@@ -223,16 +226,6 @@ void rotate(const at::BFloat16 *a, const Operand &b, float *c, int64_t m, int64_
 
 // ---- AVX-512 row kernels (codec.cpp admits these codecs only on AVX-512 BW CPUs) ----
 
-// 16 fp32 -> 16 bf16 bit patterns, round to nearest even, NaN -> 0x7FC0 (float_to_bf16).
-__m256i bf16x16(__m512 x) {
-    const __m512i u = _mm512_castps_si512(x);
-    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
-    __m512i r = _mm512_add_epi32(_mm512_add_epi32(u, _mm512_set1_epi32(0x7FFF)), lsb);
-    r = _mm512_srli_epi32(r, 16);
-    r = _mm512_mask_mov_epi32(r, _mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q), _mm512_set1_epi32(0x7FC0));
-    return _mm512_cvtepi32_epi16(r);
-}
-
 // The 16 `bits`-bit values of a chunk live in one 16*bits-bit little-endian word (2*bits
 // bytes); lane shifts of its two int64 halves, the value mask and the byte mask of the word.
 struct Chunk {
@@ -294,7 +287,8 @@ void decode_row(const uint8_t *in, float norm, int64_t d, const Chunk &chunk, __
     }
 }
 
-// Per-thread tile scratch: BM rows of fp32 (the rotation output) and of bf16 (decode input).
+// Per-thread tile scratch: BM rows of fp32 (the rotation output) and of bf16 (the rotation
+// input when it is not the page itself: decode's w, encode's widened fp8 rows).
 struct Scratch {
     std::vector<float> f32;
     std::vector<uint16_t> bf16;
@@ -342,13 +336,13 @@ const Params &params(int64_t d, int bits) {
 
 class TqMseCodec final : public Codec {
   public:
-    TqMseCodec(int bits, int64_t rows, int64_t d)
-        : bits_(bits), rows_(rows), d_(d), idx_bytes_(d * bits / 8),
+    TqMseCodec(int bits, int64_t rows, int64_t d, int elem_size)
+        : bits_(bits), rows_(rows), d_(d), elem_size_(elem_size), idx_bytes_(d * bits / 8),
           payload_bytes_(rows * (idx_bytes_ + sizeof(uint16_t))),
           name_("tqmse" + std::to_string(bits)), params_(params(d, bits)) {}
 
     const std::string &name() const override { return name_; }
-    size_t page_bytes() const override { return rows_ * d_ * sizeof(uint16_t); }
+    size_t page_bytes() const override { return rows_ * d_ * elem_size_; }
     // [rows x packed indices || rows x bf16 norm || zero padding to 64 B]
     size_t quant_bytes() const override { return align_page(payload_bytes_); }
 
@@ -379,15 +373,24 @@ class TqMseCodec final : public Codec {
     }
 
     void encode_page(const uint8_t *page, uint8_t *out) const {
-        float *z = Scratch::of(d_).f32.data();
-        const auto *x = reinterpret_cast<const at::BFloat16 *>(page);
+        Scratch &s = Scratch::of(d_);
+        float *z = s.f32.data();
         const float *bnd = params_.boundaries.data();
         const int nbnd = static_cast<int>(params_.boundaries.size());
         auto *norms = reinterpret_cast<uint16_t *>(out + rows_ * idx_bytes_);
         const Chunk chunk(bits_);
         for (int64_t m0 = 0; m0 < rows_; m0 += BM) {
             const int64_t m = std::min(BM, rows_ - m0);
-            rotate(x + m0 * d_, params_.encode_b, z, m, d_);
+            const at::BFloat16 *x;
+            if (elem_size_ == 1) {
+                for (int64_t i = 0; i < m * d_; i += 32)
+                    _mm512_storeu_si512(s.bf16.data() + i,
+                                        bf16x32_from_fp8(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(page + m0 * d_ + i))));
+                x = reinterpret_cast<const at::BFloat16 *>(s.bf16.data());
+            } else {
+                x = reinterpret_cast<const at::BFloat16 *>(page) + m0 * d_;
+            }
+            rotate(x, params_.encode_b, z, m, d_);
             for (int64_t r = 0; r < m; r++)
                 norms[m0 + r] = float_to_bf16(
                     encode_row(z + r * d_, d_, bnd, nbnd, chunk, out + (m0 + r) * idx_bytes_));
@@ -403,20 +406,25 @@ class TqMseCodec final : public Codec {
         const Chunk chunk(bits_);
         const __m512 cent = _mm512_maskz_loadu_ps(static_cast<__mmask16>((1u << (1 << bits_)) - 1),
                                                   params_.centroids.data());
-        auto *o = reinterpret_cast<uint16_t *>(out);
         for (int64_t m0 = 0; m0 < rows_; m0 += BM) {
             const int64_t m = std::min(BM, rows_ - m0);
             for (int64_t r = 0; r < m; r++) // the same fp32 product the GPU decoder rounds
                 decode_row(quant + (m0 + r) * idx_bytes_, bf16_to_float(norms[m0 + r]), d_, chunk, cent,
                            w + r * d_);
             rotate(reinterpret_cast<const at::BFloat16 *>(w), params_.decode_b, xhat, m, d_);
-            for (int64_t i = 0; i < m * d_; i += 16)
-                _mm256_storeu_si256(reinterpret_cast<__m256i *>(o + m0 * d_ + i), bf16x16(_mm512_loadu_ps(xhat + i)));
+            uint8_t *o = out + m0 * d_ * elem_size_;
+            if (elem_size_ == 1) {
+                for (int64_t i = 0; i < m * d_; i += 16)
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(o + i), fp8x16(_mm512_loadu_ps(xhat + i)));
+            } else {
+                for (int64_t i = 0; i < m * d_; i += 16)
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(o + i * 2), bf16x16(_mm512_loadu_ps(xhat + i)));
+            }
         }
     }
 
     const int bits_;
-    const int64_t rows_, d_, idx_bytes_;
+    const int64_t rows_, d_, elem_size_, idx_bytes_;
     const size_t payload_bytes_;
     const std::string name_;
     const Params &params_;
@@ -432,10 +440,10 @@ std::vector<uint16_t> tqmse_rotation(int head_dim) {
     return {data, data + p.numel()};
 }
 
-std::unique_ptr<Codec> make_tqmse(int bits, int64_t rows, int64_t head_dim) {
+std::unique_ptr<Codec> make_tqmse(int bits, int64_t rows, int64_t head_dim, int elem_size) {
     if (head_dim % 32 || head_dim > 1024)
         throw std::invalid_argument("tqmse: head_dim must be a multiple of 32 up to 1024");
-    return std::make_unique<TqMseCodec>(bits, rows, head_dim);
+    return std::make_unique<TqMseCodec>(bits, rows, head_dim, elem_size);
 }
 
 } // namespace iaxl::kv_quant

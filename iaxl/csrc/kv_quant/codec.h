@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Lossy page codecs for KV caches (kvinf's quantized host mirror). A page is `rows` head
-// vectors of `head_dim` bf16 values laid out back to back; a codec turns it into a fixed-size
-// quantized page and back. Two families, each parameterized by the bits per value:
+// vectors of `head_dim` values laid out back to back, bf16 (elem_size 2) or fp8 e4m3fn (elem_size
+// 1, vLLM's `--kv-cache-dtype fp8`); a codec turns it into a fixed-size quantized page and back
+// in the same element type. Two families, each parameterized by the bits per value:
 //
 //   tqmse<B>   TurboQuant-MSE: unit-norm rows, a shared Haar rotation, a Beta Lloyd-Max codebook
 //              of 2^B centroids; page = [rows x (head_dim*B/8) packed indices || rows x bf16 norm]
@@ -12,8 +13,8 @@
 //
 // Indices are packed as a little-endian bit stream per row (value c at bit c*B); a quantized
 // page is padded to a multiple of 64 bytes (zeros). The CPU decode and kvinf's Triton decode
-// (kvinf/quant/) are the same math on the same layout; they differ by at most one bf16 ulp
-// (fp32 accumulation order).
+// (kvinf/quant/) are the same math on the same layout; they differ by at most one ulp of the
+// element type (fp32 accumulation order).
 
 #pragma once
 
@@ -35,15 +36,16 @@ struct Codec {
     // thread without the GIL.
     virtual void encode(const uint8_t *src_base, size_t src_stride, uint8_t *dst_base,
                         size_t dst_stride, const int64_t *ids, size_t n) const = 0;
-    // The inverse, quantized pages -> bf16 pages, for tests, oracles and CPU-only consumers. Runs
-    // on the caller's thread, pages in parallel like encode.
+    // The inverse, quantized pages -> pages of the element type, for tests, oracles and CPU-only
+    // consumers. Runs on the caller's thread, pages in parallel like encode.
     virtual void decode(const uint8_t *quant_base, size_t quant_stride, uint8_t *out_base,
                         size_t out_stride, const int64_t *ids, size_t n) const = 0;
 };
 
-// "tqmse2|tqmse3|tqmse4|int2|int3|int4|copy" for pages of `page_bytes` holding bf16 vectors of
-// `head_dim`; throws std::invalid_argument for an unknown name or an unsupported geometry /
-// CPU (the caller turns that into a startup error). `copy` is the identity codec for tests.
+// "tqmse2|tqmse3|tqmse4|int2|int3|int4|copy" for pages of `page_bytes` holding vectors of
+// `head_dim` elements of `elem_size` bytes (2: bf16, 1: fp8 e4m3fn); throws std::invalid_argument
+// for an unknown name or an unsupported geometry / element type / CPU (the caller turns that
+// into a startup error). `copy` is the identity codec for tests.
 std::unique_ptr<Codec> codec_by_name(const std::string &name, size_t page_bytes, int head_dim,
                                      int elem_size);
 
@@ -53,7 +55,7 @@ std::vector<float> tqmse_centroids(int head_dim, int bits);
 std::vector<uint16_t> tqmse_rotation(int head_dim);
 
 // Family constructors (codec.cpp dispatches to them after the CPU checks).
-std::unique_ptr<Codec> make_tqmse(int bits, int64_t rows, int64_t head_dim);
-std::unique_ptr<Codec> make_intq(int bits, int64_t rows, int64_t head_dim);
+std::unique_ptr<Codec> make_tqmse(int bits, int64_t rows, int64_t head_dim, int elem_size);
+std::unique_ptr<Codec> make_intq(int bits, int64_t rows, int64_t head_dim, int elem_size);
 
 } // namespace iaxl::kv_quant

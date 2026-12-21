@@ -45,15 +45,15 @@ std::unique_ptr<Codec> codec_by_name(const std::string &name, size_t page_bytes,
     if (!(tqmse || intq) || digits.size() != 1 || digits[0] < '2' || digits[0] > '4')
         throw std::invalid_argument("kv_quant: unknown codec '" + name +
                                     "' (tqmse2|tqmse3|tqmse4|int2|int3|int4|copy)");
-    if (elem_size != 2)
-        throw std::invalid_argument("kv_quant: " + name + " needs bf16 pages");
-    if (head_dim <= 0 || page_bytes % (head_dim * 2))
+    if (elem_size != 1 && elem_size != 2)
+        throw std::invalid_argument("kv_quant: " + name + " needs bf16 or fp8 (e4m3) pages");
+    if (head_dim <= 0 || page_bytes % (head_dim * elem_size))
         throw std::invalid_argument("kv_quant: page_bytes is not a whole number of head vectors");
     if (!__builtin_cpu_supports("avx512bw"))
         throw std::invalid_argument("kv_quant: " + name + " needs an AVX-512 CPU");
     const int bits = digits[0] - '0';
-    const int64_t rows = page_bytes / (head_dim * 2);
-    return tqmse ? make_tqmse(bits, rows, head_dim) : make_intq(bits, rows, head_dim);
+    const int64_t rows = page_bytes / (head_dim * elem_size);
+    return tqmse ? make_tqmse(bits, rows, head_dim, elem_size) : make_intq(bits, rows, head_dim, elem_size);
 }
 
 } // namespace iaxl::kv_quant
