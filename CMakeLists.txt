@@ -76,10 +76,14 @@ file(GLOB COMMON_SRCS CONFIGURE_DEPENDS "${IAXL_CSRC_DIR}/common/*.c" "${IAXL_CS
 file(GLOB KV_QUANT_SRCS CONFIGURE_DEPENDS "${IAXL_CSRC_DIR}/kv_quant/*.cpp")
 set(IAXL_SRCS ${TORCH_EXT_SRCS} ${KV_POOL_SRCS} ${KV_ZIP_SRCS} ${QAT_ZIP_SRCS} ${CPU_ZIP_SRCS}
               ${IAA_ZIP_SRCS} ${COMMON_SRCS} ${KV_QUANT_SRCS})
-# The codec families use AVX-512 (checked at run time in codec.cpp, which stays generic).
+# The codec families use AVX-512 (checked at run time in codec.cpp, which stays generic); tqmse
+# also carries an AMX bf16 tile kernel, taken only when the CPU has AMX (tqmse.cpp).
 set_source_files_properties(
-    "${IAXL_CSRC_DIR}/kv_quant/tqmse.cpp" "${IAXL_CSRC_DIR}/kv_quant/intq.cpp"
+    "${IAXL_CSRC_DIR}/kv_quant/intq.cpp"
     PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq")
+set_source_files_properties(
+    "${IAXL_CSRC_DIR}/kv_quant/tqmse.cpp"
+    PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mamx-tile;-mamx-bf16")
 
 if(DEVICE STREQUAL "cuda")
     list(APPEND IAXL_SRCS "${IAXL_CSRC_DIR}/kv_xfer/cuda.cpp" "${IAXL_CSRC_DIR}/kv_xfer/dsa.cpp")

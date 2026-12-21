@@ -13,13 +13,21 @@
 namespace iaxl::kv_quant {
 
 // 16 fp32 -> 16 bf16 bit patterns, round to nearest even, NaN -> 0x7FC0 (float_to_bf16).
-inline __m256i bf16x16(__m512 x) {
+inline __m512i bf16x16_epi32(__m512 x) { // the bit patterns in the low halves of int32 lanes
     const __m512i u = _mm512_castps_si512(x);
     const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
     __m512i r = _mm512_add_epi32(_mm512_add_epi32(u, _mm512_set1_epi32(0x7FFF)), lsb);
     r = _mm512_srli_epi32(r, 16);
-    r = _mm512_mask_mov_epi32(r, _mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q), _mm512_set1_epi32(0x7FC0));
-    return _mm512_cvtepi32_epi16(r);
+    return _mm512_mask_mov_epi32(r, _mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q), _mm512_set1_epi32(0x7FC0));
+}
+
+inline __m256i bf16x16(__m512 x) { return _mm512_cvtepi32_epi16(bf16x16_epi32(x)); }
+
+// 32 fp32 (lo, then hi) -> 32 bf16 bit patterns in order: one 64-byte store instead of two.
+inline __m512i bf16x32(__m512 lo, __m512 hi) {
+    // packus narrows per 128-bit lane: [lo0..3 hi0..3 | lo4..7 hi4..7 | ...]; put the qwords in order.
+    const __m512i packed = _mm512_packus_epi32(bf16x16_epi32(lo), bf16x16_epi32(hi));
+    return _mm512_permutexvar_epi64(_mm512_set_epi64(7, 5, 3, 1, 6, 4, 2, 0), packed);
 }
 
 // 16 fp32 -> 16 fp8 e4m3fn, round to nearest even, saturating at +-448, NaN -> 0x7F
