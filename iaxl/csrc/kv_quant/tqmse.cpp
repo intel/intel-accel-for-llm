@@ -20,6 +20,21 @@
 // of its neighbours. fp8 pages are widened to bf16 (exact) into the scratch before the
 // rotation and narrowed from fp32 after it; the quantized page is the same either way.
 //
+// Why the tile kernel is interleaved, and only in encode (measured on a Xeon 6767P):
+//
+// - Run on its own, the hand-written AMX kernel is no faster than oneDNN's (1.3 vs 1.5 us per
+//   32 x 128 x 128 call, against 0.4 us of pure tdpbf16ps throughput). Tile registers are not
+//   renamed: a tileloadd into a tile has to wait for the tdpbf16ps still reading it, so one
+//   K-step (4 loads, 4 products) costs ~95 cycles whatever the instruction order. The rotation
+//   is therefore split into K-steps and issued between rows of AVX-512 work, which fills those
+//   bubbles; and the tile stores of a finished block are delayed by one step, because a tile
+//   store whose data is not ready yet stalls every later load whose low 12 address bits match
+//   (the row work reads the other scratch buffer, 16 KiB away).
+// - Interleaving does not pay off in decode. A micro-benchmark shows AMX overlapping with AVX
+//   ALU work and loads, but as soon as the AVX side issues a dozen 64 B stores per K-step
+//   (decode writes 512 B of w and 512 B of page per row) the two serialize completely. Decode
+//   keeps the single oneDNN brgemm call per tile; its gains come from the row kernels alone.
+//
 // The codebook / rotation math follows kvzip's tq2 kernel (Beta Lloyd-Max on the sphere).
 
 #include "codec.h"
