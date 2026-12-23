@@ -16,7 +16,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-import cupy  # pyright: ignore[reportMissingImports]
 import matplotlib
 import torch
 import triton
@@ -90,13 +89,6 @@ def format_size(size: int) -> str:
 
 def output_path(directory: str, name: str) -> str:
     return name if os.path.isabs(name) else os.path.join(directory, name)
-
-
-def host_cuda_view(tensor: torch.Tensor) -> torch.Tensor:
-    owner = cupy.cuda.UnownedMemory(tensor.data_ptr(), tensor.nbytes, tensor)
-    pointer = cupy.cuda.MemoryPointer(owner, 0)
-    array = cupy.ndarray((tensor.numel(),), dtype=cupy.int16, memptr=pointer)
-    return torch.from_dlpack(array)
 
 
 def build_3d_batch_ops(
@@ -309,15 +301,14 @@ def run(frag_bytes: int, args: argparse.Namespace) -> list[Result]:
             )
 
         if "triton" in args.methods:
-            src_view = src_tensor if src_tensor.is_cuda else host_cuda_view(src_tensor)
-            dst_view = dst_tensor if dst_tensor.is_cuda else host_cuda_view(dst_tensor)
             src_offsets_gpu = src_offsets.cuda()
             dst_offsets_gpu = dst_offsets.cuda()
 
             def triton_copy():
+                # Pinned host tensors are device-addressable through UVA.
                 copy_kernel[(fragments,)](
-                    src_view,
-                    dst_view,
+                    src_tensor,
+                    dst_tensor,
                     src_offsets_gpu,
                     dst_offsets_gpu,
                     FRAG=frag_elements,  # pyright: ignore[reportArgumentType]

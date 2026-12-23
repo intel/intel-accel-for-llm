@@ -54,11 +54,15 @@ class SliceCopier:
             raise ValueError("src and out must be contiguous")
         if cpu.dtype != gpu.dtype or cpu.shape[1:] != gpu.shape[:dim] + gpu.shape[dim + 1 :]:
             raise ValueError("cpu rows must match the CUDA tensor slice")
+        # KV pools select blocks along dim 0; movedim keeps the slices contiguous
+        # only when the dims before `dim` are singletons.
+        if any(n != 1 for n in gpu.shape[:dim]):
+            raise ValueError("dim must be 0 or preceded only by singleton dimensions")
 
         self._index, self._cpu_index = index, cpu_index
         self._gpu_name = f"slice.gpu.{gpu.data_ptr():#x}"
         self._cpu_name = f"slice.cpu.{cpu.data_ptr():#x}"
-        _iqt.register_kv_pool_gpu(self._gpu_name, gpu, dim)
+        _iqt.register_kv_pool_gpu(self._gpu_name, gpu.movedim(dim, 0))
         _iqt.register_kv_pool_cpu(self._cpu_name, cpu)
         self._work_stream = torch.cuda.Stream(device=gpu.device)
         backend = "dsa" if envs.IAXL_DSA_GD_ENABLE else "cuda"
