@@ -27,7 +27,6 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
     group_kernel_blocks,
 )
 
@@ -172,49 +171,54 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.model_config = vllm_config.model_config
+        self.num_layers = self.model_config.get_num_layers(
+            vllm_config.parallel_config
+        )
         # (is_mamba, layer_names) per KV cache group; all groups share one
         # block size, which is the enlarged one on hybrid models. Groups that
         # are not transferable keep their id but carry no layers.
         self.num_groups = len(kv_cache_config.kv_cache_groups)
         self.groups: dict[int, Group] = {}
         for group_id, kv_group in enumerate(kv_cache_config.kv_cache_groups):
-            spec = kv_group.kv_cache_spec
-            if isinstance(spec, UniformTypeKVCacheSpecs):
-                spec = next(iter(spec.kv_cache_specs.values()))
-            is_mamba = isinstance(spec, MambaSpec)
-            if not (kv_group.enable_kv_transfer and kv_group.kv_cache_spec.prefix_cacheable):
+            spec = next(iter(kv_group.kv_cache_specs.values()), None)
+            if not (kv_group.enable_kv_transfer and kv_group.prefix_cacheable):
                 continue
+            # Draft (MTP) layers have their own block table in vLLM; skip them
+            # so group ids stay aligned with the scheduler's per-group tables.
+            layer_names = [
+                ln
+                for ln in kv_group.layer_names
+                if extract_layer_index(ln) < self.num_layers
+            ]
+            if not layer_names:
+                continue
+            is_mamba = isinstance(spec, MambaSpec)
             self.groups[group_id] = Group(
                 is_mamba=is_mamba,
-                layer_names=list(kv_group.layer_names),
+                layer_names=layer_names,
                 label="mamba" if is_mamba else None,
             )
         self.has_mamba = any(group.is_mamba for group in self.groups.values())
-        if self.has_mamba and vllm_config.cache_config.mamba_cache_mode != "align":
+        if self.has_mamba and not vllm_config.cache_config.enable_prefix_caching:
             raise ValueError(
-                "KVShrinkConnector on hybrid models requires "
-                "mamba_cache_mode='align', got "
-                f"{vllm_config.cache_config.mamba_cache_mode!r}"
+                "KVShrinkConnector on vLLM 0.35 hybrid models requires prefix caching"
             )
         block_sizes = {
-            kv_cache_config.kv_cache_groups[group_id].kv_cache_spec.block_size
+            kv_cache_config.kv_cache_groups[group_id].block_size
             for group_id in self.groups
         }
         assert len(block_sizes) == 1, block_sizes
         self.block_size = block_sizes.pop()
         logger.info(
             "KVShrinkConnector(%s): block_size=%d, has_mamba=%s, "
-            "mamba_cache_mode=%r, prefix caching=%s",
+            "mamba_block_size=%s, prefix caching=%s",
             role.name,
             self.block_size,
             self.has_mamba,
-            vllm_config.cache_config.mamba_cache_mode,
+            vllm_config.cache_config.mamba_block_size,
             vllm_config.cache_config.enable_prefix_caching,
         )
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
-        self.num_layers = self.model_config.get_num_layers(
-            vllm_config.parallel_config
-        )
         self.vllm_device = vllm_config.device_config.device_type
         parallel_config = vllm_config.parallel_config
         # data_parallel_index, not data_parallel_rank (vLLM resets the latter
@@ -548,10 +552,8 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             )
 
         cached_reqs = scheduler_output.scheduled_cached_reqs
+        # vLLM 0.35 re-sends preempted requests through scheduled_new_reqs.
         for index, req_id in enumerate(cached_reqs.req_ids):
-            if req_id in cached_reqs.resumed_req_ids:
-                raise RuntimeError("Resuming from preemption is not supported")
-
             state = self._req_states[req_id]
             state.block_ids = self._current_block_ids(scheduler_output, req_id)
             self._add_request_to_save(
@@ -587,15 +589,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         num_blocks = self.kv_cache_config.num_blocks
         spec_by_layer: dict[str, Any] = {}
         for group in self.kv_cache_config.kv_cache_groups:
-            specs = (
-                group.kv_cache_spec.kv_cache_specs
-                if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                else {}
-            )
-            for layer_name in group.layer_names:
-                spec_by_layer[layer_name] = specs.get(
-                    layer_name, group.kv_cache_spec
-                )
+            spec_by_layer.update(group.kv_cache_specs)
 
         attn_dtype = next(
             (
@@ -634,12 +628,6 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("kv_caches must not be empty")
 
         hookless_layers = _hookless_layer_names(self.vllm_config, kv_caches)
-        self.num_hookless_layers = len(hookless_layers)
-        logger.info(
-            "KVShrinkConnector: %d of %d registered layers have no per-layer hook",
-            self.num_hookless_layers,
-            len(kv_caches),
-        )
 
         # Skip draft (MTP) layers; put layers without a hook first so the
         # early start loads them before the forward.
@@ -686,6 +674,12 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
 
         self._last_layer_name = next(reversed(kv_caches)) if kv_caches else None
         self._layer_names = list(kv_caches)
+        self.num_hookless_layers = sum(ln in hookless_layers for ln in kv_caches)
+        logger.info(
+            "KVShrinkConnector: %d of %d registered layers have no per-layer hook",
+            self.num_hookless_layers,
+            len(kv_caches),
+        )
         num_mamba_layers = sum(
             len(group.layer_names)
             for group in self.groups.values()
