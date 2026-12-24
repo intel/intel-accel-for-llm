@@ -12,7 +12,7 @@ As for GPU inference, build and start the container with `start.sh` from the rep
 
 ```bash
 export DEVICE=cpu
-export IAXL_BASE_DOCKER_IMAGE=vllm/vllm-openai-cpu:v0.33.0
+export IAXL_BASE_DOCKER_IMAGE=vllm/vllm-openai-cpu:v0.35.0
 export IAXL_DEV_DOCKER_IMAGE=vllm-iaxl-dev-cpu
 export IAXL_LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4:/opt/venv/lib/libiomp5.so
 export IAXL_QATLIB=intree # in-tree driver (qat_4xxx, VFs bound to vfio-pci); leave unset for the out-of-tree driver (/dev/qat_dev_processes)
@@ -66,7 +66,7 @@ When choosing CPUs:
 | `VLLM_CPU_KVCACHE_SPACE` | Live vLLM KV cache size in GiB. `IAXL_DDR_POOL_SIZE_GB` sizes the compressed KVShrink cache independently. |
 | `MAX_MODEL_LEN` | `--max-model-len` (default `32765`; `16384` in the `vllm-cpu` recipe). Lower it when the CPU KV cache cannot hold one full-length request. |
 | `VLLM_SERVE_EXTRA_ARGS` | More `vllm serve` options, appended to the script's defaults (split on whitespace). |
-| `BLOCK_SIZE` | `--block-size`, passed only when set. vLLM v0.33 defaults to `128` on CPU (`16` for MLA models) and needs a multiple of 32 otherwise. A CPU KV block holds `2 × num_kv_heads × block_size × head_size × dtype_bytes` bytes per layer and must fit in `IAXL_ZIP_SRC_CAP` and, compressed, in `IAXL_ZIP_DST_CAP` (both 4 MiB in `setvars.sh`). For larger blocks, raise both caps or set `IAXL_ZIP_SEGMENT_SIZE_KB` to compress each block in segments of that many KiB; then only each segment, shorter than twice that size, must fit. |
+| `BLOCK_SIZE` | `--block-size`, passed only when set. vLLM v0.35 defaults to `128` on CPU (`16` for MLA models) and needs a multiple of 32 otherwise. A CPU KV block holds `2 × num_kv_heads × block_size × head_size × dtype_bytes` bytes per layer and must fit in `IAXL_ZIP_SRC_CAP` and, compressed, in `IAXL_ZIP_DST_CAP` (both 4 MiB in `setvars.sh`). For larger blocks, raise both caps or set `IAXL_ZIP_SEGMENT_SIZE_KB` to compress each block in segments of that many KiB; then only each segment, shorter than twice that size, must fit. |
 | `IAXL_KV_DATA_SHUFFLE`, `IAXL_KV_LOSSY_TRUNC` | With both set to `0`, the codec compresses straight from the vLLM KV blocks and decompresses straight into them, with no staging copies. `setvars.sh` enables shuffle by default. Either one rewrites the codec input, so blocks are staged in scratch buffers. Shuffle improves the compression ratio at the cost of one extra pass over every block. |
 
 ## 5. Example

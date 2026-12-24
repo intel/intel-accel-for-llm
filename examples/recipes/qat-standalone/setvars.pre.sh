@@ -39,7 +39,7 @@ if [[ -z "${DEVICE:-}" ]]; then
 fi
 if [[ "$DEVICE" == cpu ]]; then
     # vLLM CPU inference, as in the vllm-cpu recipe (doc/usage/vllm-cpu-inference.en.md).
-    export IAXL_BASE_DOCKER_IMAGE=${IAXL_BASE_DOCKER_IMAGE:-vllm/vllm-openai-cpu:v0.33.0}
+    export IAXL_BASE_DOCKER_IMAGE=${IAXL_BASE_DOCKER_IMAGE:-vllm/vllm-openai-cpu:v0.35.0}
     export IAXL_DEV_DOCKER_IMAGE=${IAXL_DEV_DOCKER_IMAGE:-vllm-iaxl-dev-cpu}
     export IAXL_LD_PRELOAD=${IAXL_LD_PRELOAD:-/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4:/opt/venv/lib/libiomp5.so}
     export VLLM_CPU_KVCACHE_SPACE=${VLLM_CPU_KVCACHE_SPACE:-40} # Live vLLM KV cache in GiB
