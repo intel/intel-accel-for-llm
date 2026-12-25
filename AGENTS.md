@@ -1,5 +1,12 @@
 # AGENTS.md
 
+## General rules
+
+- Do not add a `Co-authored-by: Copilot` trailer to git commit messages.
+- Code must be concise, readable, and high-performance. Do not keep compatibility with obsolete behavior.
+- Verify functionality and performance with unit tests.
+- Modify files only with the editor edit/create tools, never via shell commands (sed, python, heredoc), so changes are reviewable in the editor.
+
 ## Build and test environment
 
 - All builds and tests run **inside the dev container**, never on the host (the host `python3` has no `torch`).
