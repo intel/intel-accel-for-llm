@@ -162,6 +162,7 @@ class KVShrinkConnectorMetadata(KVConnectorMetadata):
     reqs_to_save: RequestMetadata
     scheduled_req_ids: set[ReqId] = field(default_factory=set)
     reqs_to_promote: list[ReqId] = field(default_factory=list)
+    gpu_kv_low: bool = False
 
 
 class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
@@ -257,6 +258,8 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         self._remaining_prefill_tokens: dict[ReqId, int] = {}
         self._held_req_ids: set[ReqId] = set()
         self._step_blocked = False
+        self._gpu_block_pool: Any = None
+        self._gpu_kv_low = False
         self._reqs_to_load = RequestMetadata()
         self._reqs_to_save = RequestMetadata()
         self._current_get_tasks: Optional[dict[str, Any]] = None
@@ -289,6 +292,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         load_config = load_async_load_config_from_env(num_layers=self.num_layers)
         self.load_token_budget = load_config.load_token_budget
         self.early_start_layers = load_config.early_start_layers
+        self._put_drain_low_free_ratio = load_config.put_drain_low_free_ratio
         self.compute_token_budget = vllm_config.scheduler_config.max_num_batched_tokens
         self.prefetch_token_budget = int(
             self.load_token_budget * load_config.prefetch_budget_ratio
@@ -593,6 +597,19 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 req_id, tuple(all_ids), state.block_hashes
             )
 
+    def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
+        self._gpu_block_pool = gpu_block_pool
+
+    def _update_gpu_kv_low(self) -> bool:
+        if self._gpu_block_pool is None or self._put_drain_low_free_ratio == 0.0:
+            return False
+        free_ratio = 1.0 - self._gpu_block_pool.get_usage()
+        if free_ratio <= self._put_drain_low_free_ratio:
+            self._gpu_kv_low = True
+        elif free_ratio >= min(1.0, self._put_drain_low_free_ratio * 2.0):
+            self._gpu_kv_low = False
+        return self._gpu_kv_low
+
     def request_finished(
         self,
         request: "Request",
@@ -672,6 +689,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             # scheduler_output.num_scheduled_tokens is a dict keyed by req id.
             scheduled_req_ids=set(scheduler_output.num_scheduled_tokens.keys()),
             reqs_to_promote=reqs_to_promote,
+            gpu_kv_low=self._update_gpu_kv_low(),
         )
         self._reqs_to_load = RequestMetadata()
         self._reqs_to_save = RequestMetadata()
@@ -920,6 +938,11 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             self._pending_load_layers[req_id] = prefetch_layers
             if has_remaining_layers:
                 self._load_bundle_ids[req_id] = load_bundle_id
+
+        if self.kvstore is not None and not iaxl_envs.IAXL_RDMA_ENABLE:
+            self._store().set_puts_priority(
+                metadata.gpu_kv_low, self._put_drain_low_free_ratio
+            )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         if not self._current_get_tasks and not self._active_promoted_tasks:

@@ -16,12 +16,14 @@ class AsyncLoadConfig:
     load_token_budget: int
     prefetch_budget_ratio: float
     early_start_layers: int
+    put_drain_low_free_ratio: float
 
 
 def build_async_load_config(
     load_token_budget: int,
     prefetch_budget_ratio: float,
     early_start_layers: int,
+    put_drain_low_free_ratio: float,
     num_layers: int,
 ) -> AsyncLoadConfig:
     """Validate async-load settings and build the config."""
@@ -40,10 +42,16 @@ def build_async_load_config(
             "KVSHRINK_VLLM_KV_EARLY_START_LAYERS must be -1 or in "
             f"[1, {num_layers}), got {early_start_layers}"
         )
+    if not 0.0 <= put_drain_low_free_ratio < 1.0:
+        raise ValueError(
+            "KVSHRINK_VLLM_KV_PUT_DRAIN_LOW_FREE_RATIO must be in [0, 1), got "
+            f"{put_drain_low_free_ratio}"
+        )
     return AsyncLoadConfig(
         load_token_budget=load_token_budget,
         prefetch_budget_ratio=prefetch_budget_ratio,
         early_start_layers=early_start_layers,
+        put_drain_low_free_ratio=put_drain_low_free_ratio,
     )
 
 
@@ -89,5 +97,8 @@ def load_async_load_config_from_env(
             "KVSHRINK_VLLM_KV_PREFETCH_BUDGET_RATIO"
         ),
         early_start_layers=required_int("KVSHRINK_VLLM_KV_EARLY_START_LAYERS"),
+        put_drain_low_free_ratio=required_float(
+            "KVSHRINK_VLLM_KV_PUT_DRAIN_LOW_FREE_RATIO"
+        ),
         num_layers=num_layers,
     )
