@@ -59,6 +59,7 @@ class ReqMeta:
     # a block that is not transferred for that group.
     block_ids: tuple[list[int], ...] = ()
     block_hashes: list[str] = field(default_factory=list)
+    is_async: bool = False
     async_load_layers: int = -1
 
     def for_group(self, group_idx: int) -> tuple[list[int], list[str]]:
@@ -80,6 +81,7 @@ class ReqState:
     block_hashes: list[str] = field(default_factory=list)
     # Worker-side block tables per group, mirrored from the scheduler output.
     block_ids: list[list[int]] = field(default_factory=list)
+    is_async: bool = False
     async_load_layers: int = -1
 
 
@@ -92,11 +94,13 @@ class RequestMetadata:
         req_id: ReqId,
         block_ids: tuple[list[int], ...],
         block_hashes: list[str],
+        is_async: bool = False,
         async_load_layers: int = -1,
     ) -> None:
         self.requests[req_id] = ReqMeta(
             block_ids,
             block_hashes,
+            is_async,
             async_load_layers,
         )
 
@@ -241,6 +245,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         self._req_states: dict[ReqId, ReqState] = {}
         self._reqs_to_load = RequestMetadata()
         self._reqs_to_save = RequestMetadata()
+        self._current_get_tasks: Optional[dict[str, Any]] = None
         self._current_put_tasks: dict[ReqId, list[dict[str, Any]]] = {}
         self._deferred_finished_req_ids: set[ReqId] = set()
         self._last_layer_name: Optional[str] = None
@@ -416,6 +421,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             len(self._req_states)
         )
         use_async = num_new_tokens > 0
+        state.is_async = use_async
         if use_async:
             state.async_load_layers = selected_layers
 
@@ -462,6 +468,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             request.request_id,
             tuple(all_ids),
             state.block_hashes[load_start:load_end],
+            is_async=state.is_async,
             async_load_layers=state.async_load_layers,
         )
 
@@ -726,12 +733,32 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         if not isinstance(metadata, KVShrinkConnectorMetadata):
             raise TypeError("Unexpected connector metadata")
 
+        sync_block_ids: list[int] = []
+        sync_block_hashes: list[str] = []
+        async_reqs: list[tuple[ReqId, ReqMeta]] = []
         for req_id, request in metadata.reqs_to_load.requests.items():
             assert all(
                 len(ids) == len(request.block_hashes)
                 for group_id, ids in enumerate(request.block_ids)
                 if group_id in self.groups
             ), req_id
+            if request.is_async:
+                async_reqs.append((req_id, request))
+            else:
+                # Hybrid loads are always async: vLLM still zeroes the blocks
+                # of a synchronous load on the compute stream.
+                assert not self.has_mamba
+                sync_block_ids.extend(request.block_ids[0])
+                sync_block_hashes.extend(request.block_hashes)
+
+        # Submit synchronous (blocking) loads first as a single merged batch so
+        # they are enqueued ahead of the asynchronous loads for this pass.
+        self._current_get_tasks = None
+        if sync_block_ids:
+            self._current_get_tasks = self._store().get(
+                block_indices=sync_block_ids,
+                block_hashs=sync_block_hashes,
+            )
 
         # Wait only on promoted requests scheduled in this forward; a no-forward batch waits on none.
         if forward_context.attn_metadata is not None:
@@ -762,7 +789,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
 
         # Submit asynchronous loads per request; they are polled across
         # scheduler steps in get_finished().
-        for req_id, request in metadata.reqs_to_load.requests.items():
+        for req_id, request in async_reqs:
             # First N layers at P1 overtake waiting remaining layers, which stay at P2 until raised.
             # Layers without a per-layer hook must be loaded before the
             # forward; they lead the order, so the count has to cover them.
@@ -800,13 +827,24 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 self._load_bundle_ids[req_id] = load_bundle_id
 
     def wait_for_layer_load(self, layer_name: str) -> None:
-        if not self._active_promoted_tasks:
+        if not self._current_get_tasks and not self._active_promoted_tasks:
             return
         # Draft (MTP) layers are not registered.
         if layer_name not in self._layer_key:
             return
 
         layer_keys = [self._layer_key[layer_name]]
+
+        # Wait for the synchronous (batched) loads for this layer.
+        if self._current_get_tasks:
+            success = self._store().get_wait(
+                get_results=self._current_get_tasks,
+                layer_names=layer_keys,
+            )
+            if not success:
+                raise RuntimeError(
+                    f"Failed to load KV cache for layer {layer_name}"
+                )
 
         # Wait for the remaining layers of early-promoted async loads. Their
         # first N layers were already finalized in get_finished(); waiting on an
@@ -822,6 +860,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 )
 
         if layer_name == self._last_layer_name:
+            self._current_get_tasks = None
             self._active_promoted_tasks = {}
 
     def save_kv_layer(
