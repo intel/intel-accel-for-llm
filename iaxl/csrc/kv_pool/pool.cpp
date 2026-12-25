@@ -104,10 +104,12 @@ const KVPool &register_with_tensor(KVPool pool, const torch::Tensor *t) {
     // an attention layer reads as float32, and how a packed block-outermost cache carries
     // several page sizes. Each pool reads its pages through its own base, chunk_stride and
     // page_bytes and picks shuffle and lossy mask from its own dtype, so nothing has to
-    // agree across pools sharing a base. What stays checked is the property that makes
-    // those offsets meaningful: a page fits inside its stride, and every byte the pool
-    // addresses belongs to the storage it was registered with.
-    IAXL_CHECK(pool.page_bytes <= pool.chunk_stride, "a page must fit inside its chunk stride");
+    // agree across pools sharing a base. Rows may even overlap (a stride below the page:
+    // kvinf's fine-grid pool addresses a packed block's pages at gcd(block row, page)
+    // granularity); a copy only ever touches whole pages at row * chunk_stride. What stays
+    // checked is that every byte the pool addresses belongs to the storage it was
+    // registered with.
+    IAXL_CHECK(pool.chunk_stride > 0, "a pool's chunk stride must be positive");
     if (pool.storage_bytes > 0)
         IAXL_CHECK(pool.base >= pool.storage_base &&
                        pool.base - pool.storage_base + pool.total_bytes <= pool.storage_bytes,
