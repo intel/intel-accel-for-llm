@@ -62,6 +62,7 @@ export IAXL_DSA_GD_ENABLE=${IAXL_DSA_GD_ENABLE:-0}   # Use Intel DSA + GDRCopy t
 export KVSHRINK_VLLM_KV_LOAD_TOKEN_BUDGET=${KVSHRINK_VLLM_KV_LOAD_TOKEN_BUDGET:-65536}           # Cached tokens per step (> 0); an oversized request may run alone
 export KVSHRINK_VLLM_KV_PREFETCH_BUDGET_RATIO=${KVSHRINK_VLLM_KV_PREFETCH_BUDGET_RATIO:-2.0}     # Prefetch budget multiplier (0 = sync only, or one request at a time for async-only models)
 export KVSHRINK_VLLM_KV_EARLY_START_LAYERS=${KVSHRINK_VLLM_KV_EARLY_START_LAYERS:-4}             # -1=wait all layers, N=start prefill after first N hooked layers
+export KVSHRINK_VLLM_KV_PUT_DRAIN_LOW_FREE_RATIO=${KVSHRINK_VLLM_KV_PUT_DRAIN_LOW_FREE_RATIO:-0.20} # Prioritize local puts when GPU KV or staging free ratio <= this (0 = off)
 
 # ---- vLLM ------------------------------------------------------------------
 export MODEL="${MODEL:-Qwen/Qwen3-32B}" # Hugging Face model ID or local model path
@@ -236,7 +237,8 @@ printf '%s\n' \
     "  KVSHRINK_DSA_DEVICES=${KVSHRINK_DSA_DEVICES:-disabled}" \
     "  KVSHRINK_VLLM_KV_LOAD_TOKEN_BUDGET=$KVSHRINK_VLLM_KV_LOAD_TOKEN_BUDGET" \
     "  KVSHRINK_VLLM_KV_PREFETCH_BUDGET_RATIO=$KVSHRINK_VLLM_KV_PREFETCH_BUDGET_RATIO" \
-    "  KVSHRINK_VLLM_KV_EARLY_START_LAYERS=$KVSHRINK_VLLM_KV_EARLY_START_LAYERS"
+    "  KVSHRINK_VLLM_KV_EARLY_START_LAYERS=$KVSHRINK_VLLM_KV_EARLY_START_LAYERS" \
+    "  KVSHRINK_VLLM_KV_PUT_DRAIN_LOW_FREE_RATIO=$KVSHRINK_VLLM_KV_PUT_DRAIN_LOW_FREE_RATIO"
 
 # ---- docker (used by start.sh) ---------------------------------------------
 # A recipe's setvars.post.sh may edit CONTAINER_NAME, ENV_VARS and DOCKER_RUN_ARGS; --name and

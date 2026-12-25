@@ -25,6 +25,9 @@ using namespace profiler;
 
 enum class GpuTransferDirection { H2D, D2H };
 
+// TaskQueue bundle id of every zip_to_mem task, so set_bundles_priority() can move them.
+constexpr uint64_t kPutBundleId = UINT64_MAX;
+
 inline TaskQueue &h2d_queue();
 inline TaskQueue &d2h_queue();
 inline TaskQueue &omp_queue();

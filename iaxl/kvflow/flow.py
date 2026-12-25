@@ -118,6 +118,8 @@ class KVFlow:
         self._registered: List[str] = []  # KV pools registered by this instance
         self._pending_puts: Dict[int, Task] = {}
         self._pending_gets: Dict[int, Task] = {}
+        self._put_priority_enabled = False
+        self._staging_low = False
 
         self.mem = Mem(
             capacity_bytes=self.cache_size_bytes,
@@ -201,6 +203,8 @@ class KVFlow:
                 raise RuntimeError(f"StagingPool exhausted: need {count}, {self.chunk_pool.status()}")
             if rounds == 1:
                 start = time.perf_counter()
+                if self._put_priority_enabled and self._pending_puts:
+                    self.set_bundles_priority([_iqt.PUT_BUNDLE_ID], 1)
             rounds += 1
             for wait_fn, pending in ((self.put_wait, self._pending_puts), (self.get_wait, self._pending_gets)):
                 for task in list(pending.values()):
@@ -406,6 +410,29 @@ class KVFlow:
     def sort_priority_level(self, priority: int) -> None:
         """Stable-sorts the waiting OMP-Main tasks of level ``priority`` by sort key."""
         task_queue_sort_priority_level(priority)
+
+    def set_puts_priority(self, gpu_kv_low: bool, low_free_ratio: float) -> None:
+        """Moves waiting puts ahead of P2 loads while GPU KV blocks or staging slots run low."""
+        self._put_priority_enabled = low_free_ratio > 0.0
+        if not self._put_priority_enabled or not self._pending_puts:
+            self._staging_low = False
+            return
+        free_ratio = self.chunk_pool.available_count() / self.chunk_pool.num_slots
+        if not gpu_kv_low and not self._staging_low and free_ratio > low_free_ratio:
+            return
+        for task in list(self._pending_puts.values()):
+            if not self.put_wait({task.tensor_key: task}, wait=False):
+                break
+        if not self._pending_puts:
+            self._staging_low = False
+            return
+        free_ratio = self.chunk_pool.available_count() / self.chunk_pool.num_slots
+        if free_ratio <= low_free_ratio:
+            self._staging_low = True
+        elif free_ratio >= min(1.0, low_free_ratio * 2.0):
+            self._staging_low = False
+        if gpu_kv_low or self._staging_low:
+            self.set_bundles_priority([_iqt.PUT_BUNDLE_ID], 1)
 
     @profile_func(lambda self, get_results, *_: f"(count={len(get_results)})")
     def get_wait(
