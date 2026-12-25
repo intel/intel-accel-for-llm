@@ -5,7 +5,7 @@
 Running KVShrink in a new scenario used to mean editing four files that everyone shares: `setvars.sh`, `start.sh`, `tools/auto_config.sh` and `examples/kvshrink-vllm-serve.sh`. Scenarios differ in many ways:
 
 - **GPU or device**: a different GPU generation or vendor, XPU, or CPU-only inference, each with its own base image, runtime flags and build `DEVICE`.
-- **Model**: model size and architecture drive `TP_SIZE`, `--max-model-len`, block size, KV cache budgets and the async KV load settings (`KVSHRINK_VLLM_KV_ASYNC_LOAD_*`, whose layer counts depend on the model's layer count and per-layer load time).
+- **Model**: model size and architecture drive `TP_SIZE`, `--max-model-len`, block size, KV cache budgets and the async KV load settings (`KVSHRINK_VLLM_KV_LOAD_TOKEN_BUDGET`, `KVSHRINK_VLLM_KV_PREFETCH_BUDGET_RATIO` and `KVSHRINK_VLLM_KV_EARLY_START_LAYERS`, which depend on the model's layer count and per-layer load time).
 - **Xeon SKU and accelerators**: core count and NUMA layout, QAT versus IAA versus CPU compression, DSA availability, device-to-rank assignment and the in-tree versus out-of-tree QAT driver.
 - **Deployment role**: an inference node, a storage-only daemon node, or a client of a remote pool, with different container names, mounts and network settings.
 

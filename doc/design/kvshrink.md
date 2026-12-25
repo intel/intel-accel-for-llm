@@ -49,12 +49,11 @@ flowchart TD
     Lookup --> Hit{"External KV hit?"}
 
     Hit -->|No| Prefill["Compute prefill"]
-    Hit -->|Yes| Allocate["Allocate vLLM KV blocks"]
-    Allocate --> Mode{"Async load enabled?"}
-
-    Mode -->|No| Sync["Load and wait per layer"]
-    Mode -->|Yes| Background["Submit per-request background load"]
-    Background --> Gate["All layers or first N layers ready"]
+    Hit -->|Yes| Mode{"Choose load by token budgets"}
+    Mode -->|Wait| Retry["Retry in a later step"]
+    Mode -->|Sync| Sync["Allocate blocks and wait per layer"]
+    Mode -->|Async| Background["Allocate blocks and start background load"]
+    Background --> Gate["Request selected and required layers ready"]
     Gate --> Resume["Notify scheduler and resume request"]
     Resume --> OnDemand["Wait for remaining layers on demand"]
 
@@ -65,7 +64,7 @@ flowchart TD
     Save --> IAXL["IAXL: DSA transfer, QAT / IAA compression, cache"]
 ```
 
-The scheduler returns both the number of externally cached tokens and whether the request should load asynchronously. Synchronous requests are merged into a load batch. Asynchronous requests retain separate task state so each request can be resumed independently.
+Single-group attention models can merge synchronous loads into one batch. Multi-group and Mamba models load asynchronously. The scheduler selects background requests in arrival order, subject to the load and prefill budgets. Selected requests keep their place in the budget until vLLM schedules them for computation.
 
 With early-layer promotion, the worker reports a load complete after the first configured layers are ready. vLLM can then begin prefill while IAXL continues loading later layers; `wait_for_layer_load()` enforces the dependency immediately before each layer consumes its KV data.
 
@@ -106,12 +105,6 @@ Only the leading layers sit on the TTFT critical path. Once the request is promo
 ## Data-Path Optimizations
 
 - **Decompression-inference overlap:** KVShrink starts prefill after the configured leading KV layers are ready, while IAXL continues decompressing and loading later layers in parallel with inference.
-- **Adaptive asynchronous loading:** `KVSHRINK_VLLM_KV_ASYNC_LOAD_ENABLED` enables background loading, while `KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS_DYNAMIC_MAP` selects synchronous or layer-gated asynchronous loading for each request-concurrency range.
-- **Layer-level overlap:** `KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS` controls when a partially loaded request may resume.
+- **Load token budget:** `KVSHRINK_VLLM_KV_LOAD_TOKEN_BUDGET` sets the cached-token budget per step. Multiplying it by `KVSHRINK_VLLM_KV_PREFETCH_BUDGET_RATIO` gives the background load budget. An oversized request can run alone to avoid waiting indefinitely. A zero ratio disables prefetch for sync-capable models and allows one background request at a time otherwise.
+- **Layer-level overlap:** `KVSHRINK_VLLM_KV_EARLY_START_LAYERS` controls how many leading hooked layers must finish before an asynchronous request resumes (`-1` waits for all layers).
 - **Rank-local affinity:** CPU cores, QAT or IAA devices, and DSA work queues are assigned per tensor-parallel rank to preserve NUMA locality.
-
-The dynamic layer map uses contiguous inclusive concurrency ranges. It must
-start at zero and end with an open range. For example,
-`0-3:0,4-6:4,7-:8` selects synchronous loading for concurrency 0–3, waits for
-four layers at concurrency 4–6, and waits for eight layers at concurrency 7 or
-higher. A layer value of zero means synchronous loading for that range.
