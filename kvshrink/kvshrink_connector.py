@@ -41,7 +41,7 @@ from iaxl import KVStore, setup_root_logger
 from iaxl.envs import envs as iaxl_envs
 from iaxl.utils.affinity import bind_cpu_affinity, bind_intel_accel
 
-from .async_load_config import load_async_load_layer_config_from_env
+from .async_load_config import load_async_load_config_from_env
 
 setup_root_logger(show_pid_tid=False)
 logger = logging.getLogger(__name__)
@@ -59,6 +59,7 @@ class ReqMeta:
     # a block that is not transferred for that group.
     block_ids: tuple[list[int], ...] = ()
     block_hashes: list[str] = field(default_factory=list)
+    is_async: bool = False
     async_load_layers: int = -1
 
     def for_group(self, group_idx: int) -> tuple[list[int], list[str]]:
@@ -80,6 +81,7 @@ class ReqState:
     block_hashes: list[str] = field(default_factory=list)
     # Worker-side block tables per group, mirrored from the scheduler output.
     block_ids: list[list[int]] = field(default_factory=list)
+    is_async: bool = False
     async_load_layers: int = -1
 
 
@@ -92,11 +94,13 @@ class RequestMetadata:
         req_id: ReqId,
         block_ids: tuple[list[int], ...],
         block_hashes: list[str],
+        is_async: bool = False,
         async_load_layers: int = -1,
     ) -> None:
         self.requests[req_id] = ReqMeta(
             block_ids,
             block_hashes,
+            is_async,
             async_load_layers,
         )
 
@@ -145,10 +149,20 @@ class Group:
 
 
 @dataclass
+class AsyncLoad:
+    """A hit request whose KV is loading in the background."""
+
+    external_tokens: int
+    uncached_tokens: int
+
+
+@dataclass
 class KVShrinkConnectorMetadata(KVConnectorMetadata):
     reqs_to_load: RequestMetadata
     reqs_to_save: RequestMetadata
     scheduled_req_ids: set[ReqId] = field(default_factory=set)
+    reqs_to_promote: list[ReqId] = field(default_factory=list)
+    gpu_kv_low: bool = False
 
 
 class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
@@ -239,8 +253,16 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         self.global_size = self.dp_size * self.tp_size
 
         self._req_states: dict[ReqId, ReqState] = {}
+        self._async_loads: dict[ReqId, AsyncLoad] = {}
+        self._step_load_tokens = 0
+        self._remaining_prefill_tokens: dict[ReqId, int] = {}
+        self._held_req_ids: set[ReqId] = set()
+        self._step_blocked = False
+        self._gpu_block_pool: Any = None
+        self._gpu_kv_low = False
         self._reqs_to_load = RequestMetadata()
         self._reqs_to_save = RequestMetadata()
+        self._current_get_tasks: Optional[dict[str, Any]] = None
         self._current_put_tasks: dict[ReqId, list[dict[str, Any]]] = {}
         self._deferred_finished_req_ids: set[ReqId] = set()
         self._last_layer_name: Optional[str] = None
@@ -267,9 +289,15 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         # 0 means no bundle in the TaskQueue.
         self._next_load_bundle_id = 1
 
-        self._async_load_layer_config = load_async_load_layer_config_from_env(
-            num_layers=self.num_layers,
+        load_config = load_async_load_config_from_env(num_layers=self.num_layers)
+        self.load_token_budget = load_config.load_token_budget
+        self.early_start_layers = load_config.early_start_layers
+        self._put_drain_low_free_ratio = load_config.put_drain_low_free_ratio
+        self.compute_token_budget = vllm_config.scheduler_config.max_num_batched_tokens
+        self.prefetch_token_budget = int(
+            self.load_token_budget * load_config.prefetch_budget_ratio
         )
+        self._supports_sync_load = not self.has_mamba and self.num_groups == 1
 
         if role == KVConnectorRole.SCHEDULER:
             _, hash_block_size = resolve_kv_cache_block_sizes(
@@ -363,13 +391,39 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler Side Methods
     ############################################################
 
+    def _can_load_sync(self, external_tokens: int, uncached_tokens: int) -> bool:
+        if not self._supports_sync_load or self._async_loads:
+            return False
+        if (
+            self._step_load_tokens > 0
+            and self._step_load_tokens + external_tokens > self.load_token_budget
+        ):
+            return False
+        if self.prefetch_token_budget == 0 or not self._remaining_prefill_tokens:
+            return True
+        remaining_compute_budget = self.compute_token_budget - sum(
+            self._remaining_prefill_tokens.values()
+        )
+        return uncached_tokens <= remaining_compute_budget
+
+    def _can_load_async(self, external_tokens: int) -> bool:
+        if not self._async_loads:
+            return not self._supports_sync_load or self.prefetch_token_budget > 0
+        async_load_tokens = 0
+        for async_load in self._async_loads.values():
+            async_load_tokens += async_load.external_tokens
+        return async_load_tokens + external_tokens <= self.prefetch_token_budget
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[Optional[int], bool]:
         if self._req_states.pop(request.request_id, None) is not None:
             logger.warning("Discarded stale state for request %s", request.request_id)
+
+        if self._step_blocked and request.request_id in self._held_req_ids:
+            return None, False
 
         # vLLM always computes the last prompt token, so it is never loaded.
         num_blocks = (request.num_tokens - 1) // self.block_size
@@ -411,11 +465,24 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         matched_tokens = matched_blocks * self.block_size
         num_new_tokens = max(0, matched_tokens - num_computed_tokens)
 
-        # Concurrency is approximated by the number of in-flight requests.
-        selected_layers = self._async_load_layer_config.select(
-            len(self._req_states)
-        )
-        use_async = num_new_tokens > 0
+        uncached_tokens = request.num_tokens - num_computed_tokens - num_new_tokens
+        if num_new_tokens == 0:
+            use_async = False
+        elif not self._step_blocked and self._can_load_sync(
+            num_new_tokens, uncached_tokens
+        ):
+            use_async = False
+        elif not self._step_blocked and self._can_load_async(num_new_tokens):
+            use_async = True
+        else:
+            del self._req_states[request.request_id]
+            self._held_req_ids.add(request.request_id)
+            self._step_blocked = True
+            return None, False
+        self._held_req_ids.discard(request.request_id)
+
+        selected_layers = self.early_start_layers
+        state.is_async = use_async
         if use_async:
             state.async_load_layers = selected_layers
 
@@ -438,6 +505,19 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         state = self._req_states.get(request.request_id)
         if state is None:
             raise RuntimeError(f"Missing state for request {request.request_id}")
+
+        load_tokens = num_external_tokens
+        if num_external_tokens == 0 and request.request_id in self._async_loads:
+            load_tokens = self._async_loads.pop(request.request_id).external_tokens
+        uncached_tokens = request.num_tokens - state.num_computed_tokens - load_tokens
+        if state.is_async and num_external_tokens > 0:
+            self._async_loads[request.request_id] = AsyncLoad(
+                external_tokens=num_external_tokens,
+                uncached_tokens=uncached_tokens,
+            )
+        else:
+            self._step_load_tokens += load_tokens
+            self._remaining_prefill_tokens[request.request_id] = uncached_tokens
 
         if num_external_tokens == 0:
             return
@@ -462,6 +542,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             request.request_id,
             tuple(all_ids),
             state.block_hashes[load_start:load_end],
+            is_async=state.is_async,
             async_load_layers=state.async_load_layers,
         )
 
@@ -516,6 +597,19 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 req_id, tuple(all_ids), state.block_hashes
             )
 
+    def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
+        self._gpu_block_pool = gpu_block_pool
+
+    def _update_gpu_kv_low(self) -> bool:
+        if self._gpu_block_pool is None or self._put_drain_low_free_ratio == 0.0:
+            return False
+        free_ratio = 1.0 - self._gpu_block_pool.get_usage()
+        if free_ratio <= self._put_drain_low_free_ratio:
+            self._gpu_kv_low = True
+        elif free_ratio >= min(1.0, self._put_drain_low_free_ratio * 2.0):
+            self._gpu_kv_low = False
+        return self._gpu_kv_low
+
     def request_finished(
         self,
         request: "Request",
@@ -523,6 +617,9 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[bool, Optional[dict[str, Any]]]:
         # True = defer freeing to get_finished() (async load/save may still run).
         self._req_states.pop(request.request_id, None)
+        self._async_loads.pop(request.request_id, None)
+        self._held_req_ids.discard(request.request_id)
+        self._remaining_prefill_tokens.pop(request.request_id, None)
         return True, None
 
     def request_finished_all_groups(
@@ -561,6 +658,27 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 self._boundary_offloads(scheduler_output, req_id),
             )
 
+        reqs_to_promote: list[ReqId] = []
+        remaining_load_budget = self.load_token_budget
+        remaining_compute_budget = self.compute_token_budget
+        for req_id, async_load in self._async_loads.items():
+            if reqs_to_promote and (
+                async_load.external_tokens > remaining_load_budget
+                or async_load.uncached_tokens > remaining_compute_budget
+            ):
+                break
+            reqs_to_promote.append(req_id)
+            remaining_load_budget -= async_load.external_tokens
+            remaining_compute_budget -= async_load.uncached_tokens
+
+        for req_id in list(self._remaining_prefill_tokens):
+            self._remaining_prefill_tokens[req_id] -= num_scheduled_tokens.get(req_id, 0)
+            if self._remaining_prefill_tokens[req_id] <= 0:
+                del self._remaining_prefill_tokens[req_id]
+
+        self._step_load_tokens = 0
+        self._step_blocked = False
+
         # kvshrink loads asynchronously, but its start_load_kv only submits
         # host-side work; running it before the forward keeps the 0.23-style
         # placement (0.29 would otherwise defer it to post_forward).
@@ -570,6 +688,8 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             reqs_to_save=self._reqs_to_save,
             # scheduler_output.num_scheduled_tokens is a dict keyed by req id.
             scheduled_req_ids=set(scheduler_output.num_scheduled_tokens.keys()),
+            reqs_to_promote=reqs_to_promote,
+            gpu_kv_low=self._update_gpu_kv_low(),
         )
         self._reqs_to_load = RequestMetadata()
         self._reqs_to_save = RequestMetadata()
@@ -726,12 +846,32 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         if not isinstance(metadata, KVShrinkConnectorMetadata):
             raise TypeError("Unexpected connector metadata")
 
+        sync_block_ids: list[int] = []
+        sync_block_hashes: list[str] = []
+        async_reqs: list[tuple[ReqId, ReqMeta]] = []
         for req_id, request in metadata.reqs_to_load.requests.items():
             assert all(
                 len(ids) == len(request.block_hashes)
                 for group_id, ids in enumerate(request.block_ids)
                 if group_id in self.groups
             ), req_id
+            if request.is_async:
+                async_reqs.append((req_id, request))
+            else:
+                # Hybrid loads are always async: vLLM still zeroes the blocks
+                # of a synchronous load on the compute stream.
+                assert not self.has_mamba
+                sync_block_ids.extend(request.block_ids[0])
+                sync_block_hashes.extend(request.block_hashes)
+
+        # Submit synchronous (blocking) loads first as a single merged batch so
+        # they are enqueued ahead of the asynchronous loads for this pass.
+        self._current_get_tasks = None
+        if sync_block_ids:
+            self._current_get_tasks = self._store().get(
+                block_indices=sync_block_ids,
+                block_hashs=sync_block_hashes,
+            )
 
         # Wait only on promoted requests scheduled in this forward; a no-forward batch waits on none.
         if forward_context.attn_metadata is not None:
@@ -762,7 +902,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
 
         # Submit asynchronous loads per request; they are polled across
         # scheduler steps in get_finished().
-        for req_id, request in metadata.reqs_to_load.requests.items():
+        for req_id, request in async_reqs:
             # First N layers at P1 overtake waiting remaining layers, which stay at P2 until raised.
             # Layers without a per-layer hook must be loaded before the
             # forward; they lead the order, so the count has to cover them.
@@ -799,14 +939,30 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             if has_remaining_layers:
                 self._load_bundle_ids[req_id] = load_bundle_id
 
+        if self.kvstore is not None and not iaxl_envs.IAXL_RDMA_ENABLE:
+            self._store().set_puts_priority(
+                metadata.gpu_kv_low, self._put_drain_low_free_ratio
+            )
+
     def wait_for_layer_load(self, layer_name: str) -> None:
-        if not self._active_promoted_tasks:
+        if not self._current_get_tasks and not self._active_promoted_tasks:
             return
         # Draft (MTP) layers are not registered.
         if layer_name not in self._layer_key:
             return
 
         layer_keys = [self._layer_key[layer_name]]
+
+        # Wait for the synchronous (batched) loads for this layer.
+        if self._current_get_tasks:
+            success = self._store().get_wait(
+                get_results=self._current_get_tasks,
+                layer_names=layer_keys,
+            )
+            if not success:
+                raise RuntimeError(
+                    f"Failed to load KV cache for layer {layer_name}"
+                )
 
         # Wait for the remaining layers of early-promoted async loads. Their
         # first N layers were already finalized in get_finished(); waiting on an
@@ -822,6 +978,7 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                 )
 
         if layer_name == self._last_layer_name:
+            self._current_get_tasks = None
             self._active_promoted_tasks = {}
 
     def save_kv_layer(
@@ -878,9 +1035,15 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
+        metadata = self._get_connector_metadata()
+        if not isinstance(metadata, KVShrinkConnectorMetadata):
+            raise TypeError("Unexpected connector metadata")
+
         # Poll asynchronous load tasks submitted in start_load_kv().
         finished_recving: set[str] = set()
-        for req_id in list(self._pending_load_tasks.keys()):
+        for req_id in metadata.reqs_to_promote:
+            if req_id in finished_req_ids or req_id not in self._pending_load_tasks:
+                continue
             tasks = self._pending_load_tasks[req_id]
             prefetch_layers = self._pending_load_layers[req_id]
             if prefetch_layers == -1:

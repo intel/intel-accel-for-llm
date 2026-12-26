@@ -301,6 +301,10 @@ class KVStoreLocal:
         # Sorts the waiting load tasks of level `priority` by layer.
         self.tensorzip.sort_priority_level(priority)
 
+    def set_puts_priority(self, gpu_kv_low: bool, low_free_ratio: float) -> None:
+        # Moves waiting puts ahead of P2 loads while GPU KV blocks or staging slots run low.
+        self.tensorzip.set_puts_priority(gpu_kv_low, low_free_ratio)
+
     def get_wait(
         self,
         get_results: Dict[str, Task],
