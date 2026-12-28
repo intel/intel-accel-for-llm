@@ -54,6 +54,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // The configured slot size, not a compile-time constant: it follows
     // IAXL_STAGING_SLOT_SIZE_KB like the pool itself does.
     m.attr("STAGING_SLOT_BYTES") = static_cast<int64_t>(envs.IAXL_STAGING_SLOT_SIZE_KB) * 1024;
+    m.attr("PUT_BUNDLE_ID") = kPutBundleId;
     py::class_<kv_pool::StagingAlloc>(m, "StagingAlloc", "Staging slots of one allocation")
         .def_readonly("indices", &kv_pool::StagingAlloc::indices)
         .def_readonly("slots_per_page", &kv_pool::StagingAlloc::slots_per_page);

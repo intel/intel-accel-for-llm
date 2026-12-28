@@ -59,10 +59,10 @@ export IAXL_CPU_ZIP_ENABLE=${IAXL_CPU_ZIP_ENABLE:-0} # Enable CPU compression wo
 export IAXL_DSA_GD_ENABLE=${IAXL_DSA_GD_ENABLE:-0}   # Use Intel DSA + GDRCopy transfers (0/1)
 
 # ---- Async KV load ----------------------------------------------------------
-export KVSHRINK_VLLM_KV_ASYNC_LOAD_ENABLED=${KVSHRINK_VLLM_KV_ASYNC_LOAD_ENABLED:-1}      # Enable asynchronous KV loading (0/1)
-export KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS=${KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS:--1}       # -1=wait all layers, N=start prefill after first N layers (used when DYNAMIC=0)
-export KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS_DYNAMIC=${KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS_DYNAMIC:-1} # 0=fixed LAYERS, 1=select layers from DYNAMIC_MAP per request concurrency
-export KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS_DYNAMIC_MAP="${KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS_DYNAMIC_MAP:-0-3:1,4-6:8,7-:16}" # Contiguous START-END:LAYERS rules from 0 (start prefill after first LAYERS layers); the final range is open-ended
+export KVSHRINK_VLLM_KV_LOAD_TOKEN_BUDGET=${KVSHRINK_VLLM_KV_LOAD_TOKEN_BUDGET:-65536}           # Cached tokens per step (> 0); an oversized request may run alone
+export KVSHRINK_VLLM_KV_PREFETCH_BUDGET_RATIO=${KVSHRINK_VLLM_KV_PREFETCH_BUDGET_RATIO:-2.0}     # Prefetch budget multiplier (0 = sync only, or one request at a time for async-only models)
+export KVSHRINK_VLLM_KV_EARLY_START_LAYERS=${KVSHRINK_VLLM_KV_EARLY_START_LAYERS:-4}             # -1=wait all layers, N=start prefill after first N hooked layers
+export KVSHRINK_VLLM_KV_PUT_DRAIN_LOW_FREE_RATIO=${KVSHRINK_VLLM_KV_PUT_DRAIN_LOW_FREE_RATIO:-0.20} # Prioritize local puts when GPU KV or staging free ratio <= this (0 = off)
 
 # ---- vLLM ------------------------------------------------------------------
 export MODEL="${MODEL:-Qwen/Qwen3-32B}" # Hugging Face model ID or local model path
@@ -235,10 +235,10 @@ printf '%s\n' \
     "  KVSHRINK_CPU_OMP_THREADS_BIND=$KVSHRINK_CPU_OMP_THREADS_BIND" \
     "  KVSHRINK_QAT_DEVICES=${KVSHRINK_QAT_DEVICES:-disabled}" \
     "  KVSHRINK_DSA_DEVICES=${KVSHRINK_DSA_DEVICES:-disabled}" \
-    "  KVSHRINK_VLLM_KV_ASYNC_LOAD_ENABLED=$KVSHRINK_VLLM_KV_ASYNC_LOAD_ENABLED" \
-    "  KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS=$KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS" \
-    "  KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS_DYNAMIC=$KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS_DYNAMIC" \
-    "  KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS_DYNAMIC_MAP=$KVSHRINK_VLLM_KV_ASYNC_LOAD_LAYERS_DYNAMIC_MAP"
+    "  KVSHRINK_VLLM_KV_LOAD_TOKEN_BUDGET=$KVSHRINK_VLLM_KV_LOAD_TOKEN_BUDGET" \
+    "  KVSHRINK_VLLM_KV_PREFETCH_BUDGET_RATIO=$KVSHRINK_VLLM_KV_PREFETCH_BUDGET_RATIO" \
+    "  KVSHRINK_VLLM_KV_EARLY_START_LAYERS=$KVSHRINK_VLLM_KV_EARLY_START_LAYERS" \
+    "  KVSHRINK_VLLM_KV_PUT_DRAIN_LOW_FREE_RATIO=$KVSHRINK_VLLM_KV_PUT_DRAIN_LOW_FREE_RATIO"
 
 # ---- docker (used by start.sh) ---------------------------------------------
 # A recipe's setvars.post.sh may edit CONTAINER_NAME, ENV_VARS and DOCKER_RUN_ARGS; --name and
