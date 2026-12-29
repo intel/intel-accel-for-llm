@@ -4,11 +4,12 @@
 
 **适用版本**：`iaxl/remote_pool/*`，见 [remote_pool 设计文档](../design/remote-pool.md)。
 
-实现的核心思路：**把整个 `KVStore`（KVFlow + ScratchPool + 压缩 + DDR 池 +
+实现的核心思路：**把整个 `KVStore`（KVFlow + StagingPool + 压缩 + DDR 池 +
 持久化）搬到 daemon 节点**；vLLM worker 只保留一个薄壳 `KVStoreRemote`，接口与
 本地 `KVStore` 完全一致，内部全部通过 RPC 转发到 daemon。**数据面由 daemon 侧
-发起 RDMA**：`put` = daemon RDMA `READ` client 显存，`get` = daemon RDMA `WRITE`
-client 显存；client 不参与数据面、不需要 GPU 拷贝流、也不需要 scratch pool。
+发起 RDMA**，支持两种模式：
+- **默认 GDR 模式（`IAXL_RDMA_HOST_STAGING=0`）**：`put` = daemon RDMA `READ` client 显存，`get` = daemon RDMA `WRITE` client 显存；client 不参与数据面、不需要 GPU 拷贝流、也不需要本地 staging pool。
+- **主机内存 Staging 模式（`IAXL_RDMA_HOST_STAGING=1`）**：client 先通过本地异步 D2H/H2D（CUDA Stream 或 DSA）在本机 pinned `StagingPool` 中转 KV 块，daemon 通过 RDMA `READ`/`WRITE` 访问该主机内存缓冲，形成跨层四级流水线（GPU ↔ 本地 D2H/H2D ↔ RDMA ↔ 远端压缩/解压 + 缓存）。
 
 ---
 
@@ -83,8 +84,8 @@ daemon 侧的启动脚本是 [`examples/kvshrink-daemon.sh`](../../examples/kvsh
 | `KVSHRINK_QAT_DEVICES` | 例如 `"0,1\|2,3\|4,5\|6,7"` | 4 个 rank 各自的 QAT 设备；rank r 取第 r 项赋给 `IAXL_QAT_DEVICES` |
 | `KVSHRINK_DSA_DEVICES` | 例如 `"wq0.0\|wq1.0\|wq2.0\|wq3.0"`（可选） | 同上，赋给 `IAXL_DSA_WQS` |
 | `IAXL_KV_COMPRESSION` / `IAXL_QAT_ZIP_ENABLE` / `IAXL_IAA_ZIP_ENABLE` / `IAXL_CPU_ZIP_ENABLE` | 见 `setvars.sh` | 与本机 KVStore 完全一致的压缩后端开关 |
-| `IAXL_SCRATCH_POOL_SIZE_GB` | `8`（默认） | pinned scratch pool 大小；daemon 侧决定单次 in-flight put/get 的最大块数 |
-| `IAXL_DDR_POOL_SIZE_GB` | 未设 = 主机 RAM 的 1/10 | daemon 侧 DDR 缓存池预算 |
+| `IAXL_STAGING_POOL_SIZE_GB` | `8`（默认） | daemon 侧每个 rank 的 staging pool 大小（GB）；决定单次 in-flight put/get 的最大块数 |
+| `IAXL_DDR_POOL_SIZE_GB` | 未设 = 按主机 RAM 自动计算 | daemon 侧每个 rank 的 DDR 缓存池预算 |
 | `IAXL_CACHE_DIR` | `_data/kvcache` | daemon 侧持久化根目录（每个 `(model, tp_size, rank)` 一组 `chunks.db + chunks/`） |
 | `IAXL_API_CONTROLLER_PORT` / `IAXL_API_WORKER_BASE_PORT` | `18700` / `18800` | 管理 REST（`/v1/cache/*`）监听在 daemon 节点 |
 
@@ -105,7 +106,7 @@ export TP_SIZE=4
 export IAXL_KV_COMPRESSION=1
 export IAXL_QAT_ZIP_ENABLE=1
 export KVSHRINK_QAT_DEVICES="0|1|4|5"
-export IAXL_SCRATCH_POOL_SIZE_GB=16
+export IAXL_STAGING_POOL_SIZE_GB=16
 
 ./examples/kvshrink-daemon.sh
 ```
@@ -118,7 +119,7 @@ launcher 会自动终止其它子进程并退出。
 | 场景 | 推荐 |
 |------|------|
 | 压缩后端 | 硬件有 QAT → `IAXL_QAT_ZIP_ENABLE=1` + `KVSHRINK_QAT_DEVICES=<按 rank 分>`；没有 QAT 只有 IAA → `IAXL_IAA_ZIP_ENABLE=1`；纯 CPU 兜底 → `IAXL_CPU_ZIP_ENABLE=1` |
-| Scratch pool | `IAXL_SCRATCH_POOL_SIZE_GB=16`（每层 in-flight 上限）；日志出现 `pool: N blocks x M descs of L B` 后可根据 `nblocks` 调整 |
+| Staging pool | `IAXL_STAGING_POOL_SIZE_GB=16`（每层 in-flight 上限）；日志出现 `StagingPool: N slots x ...` 后可根据负载调整 |
 | DDR 池 | 长上下文 / 高 hit-rate 场景把 `IAXL_DDR_POOL_SIZE_GB` 加到 `RAM/2`；否则用默认 |
 
 ---
@@ -141,12 +142,17 @@ daemon 节点了；connector 里同一分支上（L148）会自动跳过
 | `IAXL_RDMA_DAEMON_PORT` | `5555` | 与 daemon 侧一致；scheduler 连 `5555`，worker r 连 `5555+1+r` |
 | `IAXL_RDMA_CLIENT_NIC_IPS` | `10.10.10.11`（必填，可以是单个IP） | client 本机 RDMA NIC IP 列表。第一个 IP 也用于 client scheduler；worker r 使用第 `r % 列表长度` 个 IP 对应的网口 |
 | `IAXL_RDMA_TP_SIZE` | `4` | 必须等于 vLLM `-tp` |
+| `IAXL_RDMA_HOST_STAGING` | `0`（默认 GDR；设 `1` 开启主机内存 staging） | `1` 时 client 先通过本地 D2H/H2D（CUDA Stream 或 DSA）经本机 pinned `StagingPool` 中转，再与远端 daemon 做主机内存间 RDMA 传输，保持跨层四级流水线并行 |
+| `IAXL_RDMA_CLIENT_STAGING_POOL_SIZE_GB` | 未设则取 `IAXL_STAGING_POOL_SIZE_GB`（默认 `8`） | `IAXL_RDMA_HOST_STAGING=1` 时 client 每个 rank 的本地 pinned staging 池大小（GB） |
 | `MODEL` | `Qwen/Qwen3-32B` | vLLM 加载的模型 ID 或本地路径；client 注册 KV Cache 时会将模型标识发送给 daemon |
 | `TP_SIZE` | `4` | vLLM `-tp` |
 
-**不需要**设置的东西：`KVSHRINK_QAT_DEVICES`、`KVSHRINK_DSA_DEVICES`、
-`IAXL_QAT_*`、`IAXL_CPU_ZIP_*`、`IAXL_IAA_*`、`IAXL_SCRATCH_POOL_SIZE_GB`、
-`IAXL_DDR_POOL_SIZE_GB`——它们只在 daemon 节点生效。
+默认 GDR 模式（`IAXL_RDMA_HOST_STAGING=0`）下，client 节点**不需要**设置
+`KVSHRINK_QAT_DEVICES`、`KVSHRINK_DSA_DEVICES`、`IAXL_QAT_*`、`IAXL_CPU_ZIP_*`、
+`IAXL_IAA_*`、`IAXL_STAGING_POOL_SIZE_GB`、`IAXL_DDR_POOL_SIZE_GB`——它们只在 daemon
+节点生效。若开启 `IAXL_RDMA_HOST_STAGING=1`，压缩与缓存池仍在 daemon 节点（可在
+daemon 侧切换 `IAXL_KV_COMPRESSION=1/0` 对比开关压缩），client 节点会启用本地
+`StagingPool` 及按 rank 的 CPU NUMA（和可选 `IAXL_DSA_GD_ENABLE=1`）亲和性绑定。
 
 ### 3.2 编译并启动
 
@@ -162,6 +168,9 @@ export IAXL_RDMA_CLIENT_NIC_IPS=10.10.10.11   # 单网口；多网口见 3.3 节
 export IAXL_RDMA_TP_SIZE=4
 export TP_SIZE=4
 export MODEL=Qwen/Qwen3-32B
+# 可选：开启 client 侧主机内存 staging（D2H/H2D + host RDMA），默认 0 为 GDR
+# export IAXL_RDMA_HOST_STAGING=1
+# export IAXL_STAGING_POOL_SIZE_GB=16
 
 ./examples/kvshrink-vllm-serve.sh
 ```

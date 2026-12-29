@@ -29,6 +29,7 @@ void Context::xfer_chunks_batch(const std::vector<int64_t> &chunk_indices,
 
 void Context::xfer_finish() {
     PROFILE_SCOPE_FMT("xfer_finish(%s,stream=%llu)", name_.c_str(), stream_id_);
+    event_recorded_.store(false, std::memory_order_release);
     auto event = event_;
     auto x = xctx_;
     auto ops = ops_;
@@ -68,16 +69,13 @@ void Context::xfer_wait() {
 }
 
 bool Context::xfer_is_complete() {
-    if (xfer_last_future_.valid() &&
-        xfer_last_future_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-        if (envs.IAXL_DEBUG_LOG)
-            fprintf(stderr, "[xfer_is_complete] %s: future not ready\n", name_.c_str());
-        return false;
-    }
+    // Poll only the atomic event_recorded_ flag rather than xfer_last_future_:
+    // on host-staging PUTs, OMP-Main's zip_to_mem calls xfer_wait() (consuming and
+    // resetting xfer_last_future_) concurrently with the daemon main thread polling
+    // xfer_is_complete() for early client-slot release.
     bool recorded = event_recorded_.load(std::memory_order_acquire);
     if (!recorded && envs.IAXL_DEBUG_LOG)
-        fprintf(stderr, "[xfer_is_complete] %s: future=%s but event_recorded=false\n",
-                name_.c_str(), xfer_last_future_.valid() ? "valid+ready" : "invalid");
+        fprintf(stderr, "[xfer_is_complete] %s: event_recorded=false\n", name_.c_str());
     return recorded;
 }
 

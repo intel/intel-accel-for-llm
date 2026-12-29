@@ -52,6 +52,13 @@ export IAXL_CMAKE_ARGS=${IAXL_CMAKE_ARGS:-""} # Extra cmake flags, e.g. "-DENABL
 export NVIDIA_RUNTIME=${NVIDIA_RUNTIME:-}     # Set to "none" to skip the nvidia docker runtime/gpus args (e.g. on a storage-only node without GPUs)
 
 # ---- Feature switches -------------------------------------------------------
+# When running as a remote_pool client (IAXL_RDMA_ENABLE=1 with client NIC IPs set),
+# compression runs exclusively on the daemon node; default client zip switches to 0 so
+# GPU-only client nodes do not require or calibrate local QAT/IAA devices.
+if env_truthy "${IAXL_RDMA_ENABLE:-0}" && [[ -n "${IAXL_RDMA_CLIENT_NIC_IPS:-}" ]]; then
+    export IAXL_KV_COMPRESSION=${IAXL_KV_COMPRESSION:-0}
+    export IAXL_QAT_ZIP_ENABLE=${IAXL_QAT_ZIP_ENABLE:-0}
+fi
 export IAXL_KV_COMPRESSION=${IAXL_KV_COMPRESSION:-1} # Enable DEFLATE compression (0/1)
 export IAXL_QAT_ZIP_ENABLE=${IAXL_QAT_ZIP_ENABLE:-1} # Enable QAT compression workers (0/1)
 export IAXL_IAA_ZIP_ENABLE=${IAXL_IAA_ZIP_ENABLE:-0} # Enable IAA (QPL) compression workers (0/1)
@@ -199,6 +206,7 @@ export IAXL_API_TIMEOUT=${IAXL_API_TIMEOUT:-60}                      # HTTP requ
 
 # ---- Remote pool (KVStore daemon over RDMA/NIXL) ----------------------------
 export IAXL_RDMA_ENABLE=${IAXL_RDMA_ENABLE:-0}                # Use remote KVStore daemon instead of local KVStore (0/1)
+export IAXL_RDMA_HOST_STAGING=${IAXL_RDMA_HOST_STAGING:-0}    # Stage KV via client host DRAM (D2H/H2D + host RDMA) instead of GDR (0/1)
 export IAXL_RDMA_DAEMON_NIC_IPS=${IAXL_RDMA_DAEMON_NIC_IPS:-} # Daemon RDMA NIC IPs per rank (a single IP is allowed); first is also the control-plane IP (required)
 export IAXL_RDMA_CLIENT_NIC_IPS=${IAXL_RDMA_CLIENT_NIC_IPS:-} # Client RDMA NIC IPs per rank (a single IP is allowed); first is also the scheduler IP (required on client)
 export IAXL_RDMA_DAEMON_PORT=${IAXL_RDMA_DAEMON_PORT:-5555}   # Scheduler port; rank r listens on port+1+r
@@ -228,6 +236,8 @@ printf '%s\n' \
     "  IAXL_IAA_ZIP_ENABLE=$IAXL_IAA_ZIP_ENABLE" \
     "  IAXL_CPU_ZIP_ENABLE=$IAXL_CPU_ZIP_ENABLE" \
     "  IAXL_DSA_GD_ENABLE=$IAXL_DSA_GD_ENABLE" \
+    "  IAXL_RDMA_ENABLE=$IAXL_RDMA_ENABLE" \
+    "  IAXL_RDMA_HOST_STAGING=$IAXL_RDMA_HOST_STAGING" \
     "  IAXL_DSA_H2D_CROSSOVER_KB=${IAXL_DSA_H2D_CROSSOVER_KB:-unset}" \
     "  IAXL_DSA_D2H_CROSSOVER_KB=${IAXL_DSA_D2H_CROSSOVER_KB:-unset}" \
     "  IAXL_ZIP_SEGMENT_SIZE_KB=${IAXL_ZIP_SEGMENT_SIZE_KB:-unset}" \

@@ -66,6 +66,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("close", &kv_pool::StagingPool::close)
         .def_property_readonly("num_slots", &kv_pool::StagingPool::num_slots)
         .def_property_readonly("slot_bytes", &kv_pool::StagingPool::slot_bytes)
+        .def_property_readonly("tensor", &kv_pool::StagingPool::tensor)
         .def("available_count", &kv_pool::StagingPool::available)
         .def("total_bytes", &kv_pool::StagingPool::total_bytes)
         .def("status", &kv_pool::StagingPool::status);
@@ -75,13 +76,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "register_kv_pool_remote",
         [](std::string name, const std::string &peer, uintptr_t base, const std::vector<int64_t> &shape,
            int64_t elem_size, at::ScalarType dtype, int dev_id,
-           int64_t chunk_stride) -> const kv_pool::KVPool & {
+           int64_t chunk_stride, bool remote_dram) -> const kv_pool::KVPool & {
             return kv_pool::register_kv_pool_remote(std::move(name), peer, base, shape, elem_size,
                                                     static_cast<int32_t>(dtype), dev_id,
-                                                    chunk_stride);
+                                                    chunk_stride, remote_dram);
         },
         py::arg("name"), py::arg("peer"), py::arg("base"), py::arg("shape"), py::arg("elem_size"),
         py::arg("dtype"), py::arg("dev_id"), py::arg("chunk_stride") = 0,
+        py::arg("remote_dram") = false,
         py::return_value_policy::reference);
     m.def("unregister_kv_pool", &kv_pool::unregister_kv_pool, py::arg("name"));
     m.def("get_kv_pool", &kv_pool::get_kv_pool, py::arg("name"), py::return_value_policy::reference);
@@ -194,6 +196,38 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                 }
             },
             "unzip_from_mem() for each context; allocations[i] is None when in place.",
+            py::arg("cache"), py::arg("label"), py::arg("contexts"), py::arg("chunk_labels"),
+            py::arg("chunk_indices"), py::arg("allocations"), py::arg("priorities"),
+            py::arg("bundle_id"), py::arg("sort_keys"), py::call_guard<py::gil_scoped_release>())
+        .def_static(
+            "unzip_from_mem_batch",
+            [](kv_pool::Mem &mem, const std::string &label, const std::vector<Context *> &contexts,
+               std::vector<std::string> chunk_labels,
+               std::vector<std::vector<int64_t>> chunk_indices,
+               const std::vector<const kv_pool::StagingAlloc *> &allocations,
+               const std::vector<int> &priorities, uint64_t bundle_id,
+               const std::vector<int64_t> &sort_keys) {
+                IAXL_CHECK(chunk_indices.size() == contexts.size() &&
+                               allocations.size() == contexts.size() &&
+                               priorities.size() == contexts.size() &&
+                               sort_keys.size() == contexts.size(),
+                           "unzip_from_mem_batch: contexts, chunk_indices, allocations, "
+                           "priorities and sort_keys differ");
+                auto shared_labels =
+                    std::make_shared<const std::vector<std::string>>(std::move(chunk_labels));
+                for (size_t i = 0; i < contexts.size(); i++) {
+                    Context *ctx = contexts[i];
+                    const std::string &tensor_key = ctx->pool().name;
+                    auto shared_indices =
+                        std::make_shared<const std::vector<int64_t>>(std::move(chunk_indices[i]));
+                    const std::vector<int64_t> &cpu_block_indices =
+                        allocations[i] ? allocations[i]->indices : *shared_indices;
+                    ctx->unzip_from_mem(mem, label, tensor_key, shared_labels, shared_indices,
+                                        cpu_block_indices, priorities[i], bundle_id, sort_keys[i]);
+                }
+            },
+            "unzip_from_mem() for each context with per-context chunk_indices; "
+            "allocations[i] is None when in place.",
             py::arg("cache"), py::arg("label"), py::arg("contexts"), py::arg("chunk_labels"),
             py::arg("chunk_indices"), py::arg("allocations"), py::arg("priorities"),
             py::arg("bundle_id"), py::arg("sort_keys"), py::call_guard<py::gil_scoped_release>())

@@ -224,14 +224,14 @@ class KVFlow:
         chunk_labels,
         description="",
         skip_compression_count=0: (
-            f"({description},count={len(chunk_indices)})"
+            f"({description},count={len(chunk_labels)})"
         )
     )
     def put(
         self,
         label: str,
         tensor_keys: List[str],
-        chunk_indices: List[int],
+        chunk_indices: Union[List[int], Dict[str, List[int]]],
         chunk_labels: List[str],
         description: str = "",
         skip_compression_count: int = 0,
@@ -240,16 +240,29 @@ class KVFlow:
 
         self._ensure_streams()
         assert tensor_keys, "tensor_keys must not be empty"
-        assert chunk_indices, "chunk_indices must not be empty"
-        assert len(chunk_indices) == len(chunk_labels), (
-            "chunk_indices and chunk_labels must have the same length"
-        )
+        assert chunk_labels, "chunk_labels must not be empty"
+        per_layer_indices = isinstance(chunk_indices, dict)
+        num_chunks = len(chunk_labels)
+        if per_layer_indices:
+            for tensor_key in tensor_keys:
+                if tensor_key not in chunk_indices:
+                    raise ValueError(f"chunk_indices is missing tensor key {tensor_key}")
+                assert len(chunk_indices[tensor_key]) == num_chunks, (
+                    "chunk_indices[tensor_key] and chunk_labels must have the same length"
+                )
+        else:
+            assert chunk_indices, "chunk_indices must not be empty"
+            assert len(chunk_indices) == num_chunks, (
+                "chunk_indices and chunk_labels must have the same length"
+            )
 
         results = {}
         first_tensor = True
-        num_chunks = len(chunk_indices)
 
         for tensor_index, tensor_key in enumerate(tensor_keys):
+            layer_indices = (
+                chunk_indices[tensor_key] if per_layer_indices else chunk_indices
+            )
             ctx = self._create_ctx(
                 tensor_key, GpuTransferDirection.D2H, description, work_stream=self.put_stream
             )
@@ -258,11 +271,11 @@ class KVFlow:
                     ctx.xfer_wait_cur_stream(sync_cur_stream=True)
                 first_tensor = False
             if self._in_place:
-                blocks = chunk_indices
+                blocks = layer_indices
             else:
                 allocation = self._allocate(num_chunks, tensor_key)
                 blocks = allocation.indices
-                ctx.xfer_chunks_batch(chunk_indices, blocks)
+                ctx.xfer_chunks_batch(layer_indices, blocks)
             ctx.xfer_finish()
 
             compress = tensor_index >= skip_compression_count
@@ -317,14 +330,14 @@ class KVFlow:
 
     @profile_func(
         lambda self, label, tensor_keys, chunk_indices, chunk_labels, description, **_: (
-            f"({description},count={len(chunk_indices)})"
+            f"({description},count={len(chunk_labels)})"
         )
     )
     def get(
         self,
         label: str,
         tensor_keys: List[str],
-        chunk_indices: List[int],
+        chunk_indices: Union[List[int], Dict[str, List[int]]],
         chunk_labels: List[str],
         description: str = "",
         priorities: Optional[Dict[str, int]] = None,
@@ -336,10 +349,21 @@ class KVFlow:
 
         self._ensure_streams()
         assert tensor_keys, "tensor_keys must not be empty"
-        assert chunk_indices, "chunk_indices must not be empty"
-        assert len(chunk_indices) == len(chunk_labels), (
-            "chunk_indices and chunk_labels must have the same length"
-        )
+        assert chunk_labels, "chunk_labels must not be empty"
+        per_layer_indices = isinstance(chunk_indices, dict)
+        num_chunks = len(chunk_labels)
+        if per_layer_indices:
+            for tensor_key in tensor_keys:
+                if tensor_key not in chunk_indices:
+                    raise ValueError(f"chunk_indices is missing tensor key {tensor_key}")
+                assert len(chunk_indices[tensor_key]) == num_chunks, (
+                    "chunk_indices[tensor_key] and chunk_labels must have the same length"
+                )
+        else:
+            assert chunk_indices, "chunk_indices must not be empty"
+            assert len(chunk_indices) == num_chunks, (
+                "chunk_indices and chunk_labels must have the same length"
+            )
         for tensor_key in tensor_keys:
             if priorities is not None and tensor_key not in priorities:
                 raise ValueError(f"priorities is missing tensor key {tensor_key}")
@@ -347,14 +371,17 @@ class KVFlow:
                 raise ValueError(f"sort_keys is missing tensor key {tensor_key}")
 
         results = {}
-        num_chunks = len(chunk_indices)
         contexts: List[Context] = []
+        layer_indices_list: List[List[int]] = []
         allocations: List[Optional[StagingAlloc]] = []
         priority_list: List[int] = []
         sort_key_list: List[int] = []
 
         first_tensor = True
         for tensor_key in tensor_keys:
+            layer_indices = (
+                chunk_indices[tensor_key] if per_layer_indices else chunk_indices
+            )
             ctx = self._create_ctx(
                 tensor_key, GpuTransferDirection.H2D, description, work_stream=self.get_stream
             )
@@ -367,18 +394,29 @@ class KVFlow:
                 page_bytes = _iqt.get_kv_pool(tensor_key).page_bytes
                 allocation = self.chunk_pool.allocate(num_chunks, page_bytes)
                 if allocation is None:
-                    Context.unzip_from_mem_batch(
-                        self.mem, label, contexts, chunk_labels, chunk_indices, allocations,
-                        priority_list, bundle_id, sort_key_list,
-                    )
-                    contexts = []
-                    allocations = []
-                    priority_list = []
-                    sort_key_list = []
+                    if contexts:
+                        Context.unzip_from_mem_batch(
+                            self.mem,
+                            label,
+                            contexts,
+                            chunk_labels,
+                            layer_indices_list if per_layer_indices else chunk_indices,
+                            allocations,
+                            priority_list,
+                            bundle_id,
+                            sort_key_list,
+                        )
+                        contexts = []
+                        layer_indices_list = []
+                        allocations = []
+                        priority_list = []
+                        sort_key_list = []
                     allocation = self._allocate(num_chunks, tensor_key)
             priority = 0 if priorities is None else priorities[tensor_key]
             sort_key = -1 if sort_keys is None else sort_keys[tensor_key]
             contexts.append(ctx)
+            if per_layer_indices:
+                layer_indices_list.append(layer_indices)
             allocations.append(allocation)
             priority_list.append(priority)
             sort_key_list.append(sort_key)
@@ -393,10 +431,18 @@ class KVFlow:
             if not self._in_place:
                 self._pending_gets[id(task)] = task
 
-        Context.unzip_from_mem_batch(
-            self.mem, label, contexts, chunk_labels, chunk_indices, allocations,
-            priority_list, bundle_id, sort_key_list,
-        )
+        if contexts:
+            Context.unzip_from_mem_batch(
+                self.mem,
+                label,
+                contexts,
+                chunk_labels,
+                layer_indices_list if per_layer_indices else chunk_indices,
+                allocations,
+                priority_list,
+                bundle_id,
+                sort_key_list,
+            )
         return results
 
     def set_bundles_priority(self, bundle_ids: List[int], priority: int) -> int:

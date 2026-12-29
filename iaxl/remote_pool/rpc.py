@@ -32,6 +32,7 @@ HELLO, REGISTER_KV_CACHES, REGISTER_LAYERS, PUT, GET, HAS, STATUS, METRICS, PERS
 
 REQ_FMT, RESP_FMT, PUSH_FMT = "<cBIQ", "<cIB", "<cIH"
 REQ_SIZE, RESP_SIZE, PUSH_SIZE = (struct.calcsize(f) for f in (REQ_FMT, RESP_FMT, PUSH_FMT))
+PER_LAYER_INDICES_FLAG = 0x8000
 
 
 def rank_port(port: int, rank: int) -> int:
@@ -58,15 +59,22 @@ def unpack_hashes(buf: bytes, off: int = 0):
 
 
 def pack_blocks(block_indices, block_hashs, layer_idx, description: str, label: str = "",
-                priorities: Optional[List[int]] = None, bundle_id: int = 0) -> bytes:
-    """`priorities`: one OMP-Main level per entry of `layer_idx` (GET only; None: level 0)."""
+                priorities: Optional[List[int]] = None, bundle_id: int = 0,
+                per_layer: bool = False) -> bytes:
+    """`priorities`: one OMP-Main level per entry of `layer_idx` (GET only; None: level 0).
+    When `per_layer=True`, `block_indices` holds one index list per layer in `layer_idx`."""
     desc = description.encode()
     lab = label.encode()
     levels = priorities or []
+    nl = len(layer_idx)
+    if nl >= PER_LAYER_INDICES_FLAG:
+        raise ValueError(f"pack_blocks: too many layers ({nl})")
+    indices_arr = np.asarray(block_indices, dtype=np.int32).reshape(-1)
+    nl_wire = (nl | PER_LAYER_INDICES_FLAG) if per_layer else nl
     return b"".join((
-        struct.pack("<IHHHHQ", len(block_indices), len(layer_idx), len(levels), len(desc),
+        struct.pack("<IHHHHQ", len(indices_arr), nl_wire, len(levels), len(desc),
                     len(lab), bundle_id),
-        np.asarray(block_indices, dtype=np.int32).tobytes(),
+        indices_arr.tobytes(),
         np.asarray(layer_idx, dtype=np.int16).tobytes(),
         np.asarray(levels, dtype=np.int8).tobytes(),
         pack_hashes(block_hashs),
@@ -76,10 +84,17 @@ def pack_blocks(block_indices, block_hashs, layer_idx, description: str, label: 
 
 
 def unpack_blocks(buf: bytes):
-    n, nl, npri, nd, nlab, bundle_id = struct.unpack_from("<IHHHHQ", buf)
+    n, nl_wire, npri, nd, nlab, bundle_id = struct.unpack_from("<IHHHHQ", buf)
+    per_layer = bool(nl_wire & PER_LAYER_INDICES_FLAG)
+    nl = nl_wire & ~PER_LAYER_INDICES_FLAG
     off = 20
-    indices = np.frombuffer(buf, np.int32, count=n, offset=off).tolist()
+    raw_indices = np.frombuffer(buf, np.int32, count=n, offset=off)
     off += 4 * n
+    if per_layer:
+        reshaped = raw_indices.reshape(nl, -1) if nl > 0 else raw_indices.reshape(0, 0)
+        indices = [reshaped[i].tolist() for i in range(nl)]
+    else:
+        indices = raw_indices.tolist()
     layer_idx = np.frombuffer(buf, np.int16, count=nl, offset=off).tolist()
     off += 2 * nl
     priorities = np.frombuffer(buf, np.int8, count=npri, offset=off).tolist()
@@ -87,7 +102,7 @@ def unpack_blocks(buf: bytes):
     hashes, off = unpack_hashes(buf, off)
     desc = buf[off:off + nd].decode()
     off += nd
-    return indices, hashes, layer_idx, desc, buf[off:off + nlab].decode(), priorities, bundle_id
+    return indices, hashes, layer_idx, desc, buf[off:off + nlab].decode(), priorities, bundle_id, per_layer
 
 
 def pack_has(block_hashs: List[str], label: str = "", truncate: bool = True) -> bytes:
@@ -132,10 +147,13 @@ def _json_call(name: str):
 
 class RpcChannel:
     """Synchronous, single-outstanding client channel. `on_push(job_id, layer_idx)`
-    receives `done` pushes that arrive while waiting for responses or in drain()."""
+    receives `done` pushes that arrive while waiting for responses or in drain();
+    `on_xfer_done(job_id, layer_idx)` receives early RDMA-READ completion pushes (`b"X"`)."""
 
-    def __init__(self, xfer, peer: str, on_push: Callable[[int, int], None]):
+    def __init__(self, xfer, peer: str, on_push: Callable[[int, int], None],
+                 on_xfer_done: Optional[Callable[[int, int], None]] = None):
         self.xfer, self.peer, self.on_push = xfer, peer, on_push
+        self.on_xfer_done = on_xfer_done
         self.buf = _ctrl_buffer(pin=True)
         self.buf_np = self.buf.numpy()
         self.buf_ptr = self.buf.data_ptr()
@@ -173,6 +191,10 @@ class RpcChannel:
             if kind == b"D":
                 _, job_id, layer_idx = struct.unpack_from(PUSH_FMT, msg)
                 self.on_push(job_id, layer_idx)
+            elif kind == b"X":
+                _, job_id, layer_idx = struct.unpack_from(PUSH_FMT, msg)
+                if self.on_xfer_done is not None:
+                    self.on_xfer_done(job_id, layer_idx)
             elif kind == b"R":
                 _, seq, ok = struct.unpack_from(RESP_FMT, msg)
                 self._resp = (seq, ok, msg[RESP_SIZE:])
@@ -188,6 +210,7 @@ class Job:
     tasks: dict
     is_put: bool
     not_done: Set[str] = field(default_factory=set)
+    xfer_not_done: Set[str] = field(default_factory=set)
 
 
 class KVStoreService:
@@ -200,6 +223,7 @@ class KVStoreService:
         self.ctrl_np = self.ctrl.numpy()
         xfer.register_memory(self.ctrl, "rpc.ctrl")
         self.kvstore = None
+        self.host_staging = False
         self.layer_names: List[str] = []
         self.layer_idx: Dict[str, int] = {}
         self.remote_names: List[str] = []  # Remote KV pools registered for the current client
@@ -230,15 +254,40 @@ class KVStoreService:
         self._check_topology(req)
         if self.kvstore is not None:
             raise RuntimeError("kv_caches already registered")
+        self.host_staging = bool(req.get("host_staging", False))
+        staging = req.get("staging")
+        if self.host_staging and not staging:
+            raise ValueError("host_staging=True requires client staging pool metadata")
         kv_caches = {}
         for name, t in req["layers"].items():
             dtype = getattr(torch, t["dtype"])
             shape = tuple(t["shape"])
-            rt = RemoteTensor(peer, t["base"], shape, dtype, t["dev_id"])
-            # One Remote pool per layer name; hybrid layers sharing a buffer share its RDMA dlist.
-            torch_ext.register_kv_pool_remote(name, peer, rt.base, list(shape), rt.element_size(),
-                                              dtype, rt.dev_id,
-                                              t.get("chunk_stride", 0))
+            if self.host_staging:
+                elem_size = torch.tensor([], dtype=dtype).element_size()
+                page_bytes = elem_size
+                for dim in shape[1:]:
+                    page_bytes *= dim
+                slot_bytes = int(staging["slot_bytes"])
+                num_slots = int(staging["num_slots"])
+                slots_per_page = (page_bytes + slot_bytes - 1) // slot_bytes
+                num_starts = num_slots - slots_per_page + 1
+                if num_starts <= 0:
+                    raise ValueError(
+                        f"Client StagingPool ({num_slots} slots x {slot_bytes} B) "
+                        f"cannot fit one page of layer {name} ({page_bytes} B)"
+                    )
+                remote_shape = (num_starts, *shape[1:])
+                rt = RemoteTensor(peer, int(staging["base"]), remote_shape, dtype, 0)
+                torch_ext.register_kv_pool_remote(
+                    name, peer, rt.base, list(remote_shape), elem_size,
+                    dtype, 0, slot_bytes, True,
+                )
+            else:
+                rt = RemoteTensor(peer, t["base"], shape, dtype, t["dev_id"])
+                # One Remote pool per layer name; hybrid layers sharing a buffer share its RDMA dlist.
+                torch_ext.register_kv_pool_remote(name, peer, rt.base, list(shape), rt.element_size(),
+                                                  dtype, rt.dev_id,
+                                                  t.get("chunk_stride", 0))
             self.remote_names.append(name)
             kv_caches[name] = rt
         self.kvstore = KVStoreLocal(model_name=req["model_name"], kv_caches=kv_caches,
@@ -262,10 +311,16 @@ class KVStoreService:
         self.layer_idx = {n: i for i, n in enumerate(self.layer_names)}
 
     def _xfer(self, peer, payload, is_put):
-        indices, hashes, layer_idx, desc, label, priorities, bundle_id = unpack_blocks(payload)
+        indices, hashes, layer_idx, desc, label, priorities, bundle_id, per_layer = unpack_blocks(payload)
         names = [self.layer_names[i] for i in layer_idx] or None
+        if per_layer:
+            if names is None or len(indices) != len(names):
+                raise ValueError("per-layer block_indices require explicit matching layer_idx")
+            block_indices = {name: idx for name, idx in zip(names, indices)}
+        else:
+            block_indices = indices
         if is_put:
-            tasks = self.kvstore.put(indices, hashes, names, desc, label=label or None)
+            tasks = self.kvstore.put(block_indices, hashes, names, desc, label=label or None)
         else:
             layer_priorities = None
             if priorities:
@@ -274,10 +329,11 @@ class KVStoreService:
                 layer_priorities = {}
                 for name, priority in zip(names, priorities):
                     layer_priorities[name] = priority
-            tasks = self.kvstore.get(indices, hashes, names, desc, label=label or None,
+            tasks = self.kvstore.get(block_indices, hashes, names, desc, label=label or None,
                                      priorities=layer_priorities, bundle_id=bundle_id)
         self._next_job = job_id = (self._next_job + 1) & 0xFFFFFFFF
-        self.jobs[job_id] = Job(peer, tasks, is_put, set(tasks.keys()))
+        xfer_not_done = set(tasks.keys()) if (is_put and self.host_staging) else set()
+        self.jobs[job_id] = Job(peer, tasks, is_put, set(tasks.keys()), xfer_not_done)
         return struct.pack("<I", job_id)
 
     def _put(self, peer, payload):
@@ -330,8 +386,8 @@ class KVStoreService:
 
     # -- completion polling --------------------------------------------------
     def poll_done(self):
-        """Yield (job_id, layer_idx, peer) for every layer that completed since the
-        last call; completed layers release their pool blocks immediately."""
+        """Yield (kind, job_id, layer_idx, peer) for every event completed since the
+        last call; completed layers release their daemon pool blocks immediately."""
         kv = self.kvstore
         for job_id in list(self.jobs):
             job = self.jobs[job_id]
@@ -339,7 +395,13 @@ class KVStoreService:
             for name in list(job.not_done):
                 if wait(job.tasks, [name], wait=False):
                     job.not_done.discard(name)
-                    yield job_id, self.layer_idx[name], job.peer
+                    job.xfer_not_done.discard(name)
+                    yield b"D", job_id, self.layer_idx[name], job.peer
+            for name in list(job.xfer_not_done):
+                task = job.tasks[name]
+                if task.ctx is None or task.ctx.xfer_is_complete():
+                    job.xfer_not_done.discard(name)
+                    yield b"X", job_id, self.layer_idx[name], job.peer
             if not job.not_done:
                 del self.jobs[job_id]
 
@@ -361,9 +423,9 @@ def serve(xfer, service: KVStoreService, idle_spin: int = 2000, idle_sleep: floa
             xfer.send_notif(peer, struct.pack(RESP_FMT, b"R", seq, ok) + body)
             if method == STOP:
                 return
-        for job_id, layer_idx, peer in service.poll_done():
+        for kind, job_id, layer_idx, peer in service.poll_done():
             busy = True
-            xfer.send_notif(peer, struct.pack(PUSH_FMT, b"D", job_id, layer_idx))
+            xfer.send_notif(peer, struct.pack(PUSH_FMT, kind, job_id, layer_idx))
         if busy or service.jobs:
             idle = 0
         elif idle < idle_spin:
