@@ -144,7 +144,7 @@ void Context::zip_to_mem(kv_pool::Mem &mem, const std::string &label, const std:
                 IAXL_CHECK(false, "zip_to_mem: unexpected asynchronous exception");
             }
         },
-        TaskQueue::PRIORITY_LOW);
+        TaskQueue::PRIORITY_LOW, kPutBundleId);
 }
 
 void Context::unzip_from_mem(kv_pool::Mem &mem, const std::string &label,
