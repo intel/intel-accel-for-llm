@@ -1,9 +1,20 @@
 #!/bin/bash -e
 # Usage: tensor_xfer_benchmark.sh [--ranks N] [tensor_xfer_benchmark.py options]
 
+export IAXL_IN_CONTAINER=${IAXL_IN_CONTAINER:-1}
 export IAXL_DSA_GD_ENABLE=1
-export IAXL_DSA_H2D_CROSSOVER_KB=0
-export IAXL_DSA_D2H_CROSSOVER_KB=0
+export IAXL_DSA_AUTO_FALLBACK=${IAXL_DSA_AUTO_FALLBACK:-1}
+case "${IAXL_DSA_AUTO_FALLBACK,,}" in
+    1|true|yes|on) ;;
+    0|false|no|off)
+        export IAXL_DSA_H2D_CROSSOVER_KB=0
+        export IAXL_DSA_D2H_CROSSOVER_KB=0
+        ;;
+    *)
+        echo "ERROR: invalid IAXL_DSA_AUTO_FALLBACK='$IAXL_DSA_AUTO_FALLBACK' (expected 0/1)" >&2
+        exit 1
+        ;;
+esac
 
 RANKS=1
 ARGS=()

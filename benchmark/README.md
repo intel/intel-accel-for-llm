@@ -47,6 +47,8 @@ bash benchmark/tensor_xfer/tensor_xfer_benchmark.sh --direction h2d --methods ia
 
 `--ranks N` runs one process per TP rank (rank `r` on GPU `r`, bound like the KVStore benchmark) and reports the per-rank average.
 
+`IAXL_DSA_AUTO_FALLBACK` defaults to `1`: `setvars.sh` calibrates the H2D/D2H crossover block sizes and automatically falls back from DSA to `cudaMemcpy3DBatchAsync` at and above the crossover. Set `IAXL_DSA_AUTO_FALLBACK=0` to disable fallback and benchmark pure DSA.
+
 All generated files go to `/_data/tensor_xfer_benchmark`; change it with `--output-dir`.
 
 Add `--flamegraph` to profile with `perf record`. perf is driven through its control FIFO, so only the timed iterations are sampled (warmup is excluded), and every thread of the process is covered, including the native IAXL DSA workers. The run writes a flame graph SVG plus a `.folded` file for `flamegraph.pl` or speedscope, and keeps the raw `perf.data` for `perf report`.

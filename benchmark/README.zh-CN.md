@@ -47,6 +47,8 @@ bash benchmark/tensor_xfer/tensor_xfer_benchmark.sh --direction h2d --methods ia
 
 `--ranks N` 为每个 TP rank 启动一个进程（rank `r` 使用 GPU `r`，绑定方式与 KVStore 测试相同），并报告各 rank 的平均值。
 
+`IAXL_DSA_AUTO_FALLBACK` 默认为 `1`：`setvars.sh` 会自动标定 H2D/D2H 拐点块大小，并在达到拐点及以上的大块时自动从 DSA 回退到 `cudaMemcpy3DBatchAsync`。设置 `IAXL_DSA_AUTO_FALLBACK=0` 可关闭自动回退，仅测试纯 DSA。
+
 所有生成的文件都放在 `/_data/tensor_xfer_benchmark`，可用 `--output-dir` 修改。
 
 加上 `--flamegraph` 可使用 `perf record` 采样。perf 通过 control FIFO 控制，因此只采集计时迭代（不含 warmup），并覆盖进程的所有线程，包括 IAXL DSA 的原生工作线程。运行后会生成火焰图 SVG、供 `flamegraph.pl` 或 speedscope 使用的 `.folded` 文件，并保留原始 `perf.data` 以供 `perf report` 分析。
