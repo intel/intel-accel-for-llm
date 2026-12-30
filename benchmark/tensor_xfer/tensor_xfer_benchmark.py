@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compare fragmented CUDA, Triton, and IAXL DSA transfers.
+"""Compare fragmented CUDA, Triton, and IAXL transfers.
 
 Example:
     IAXL_DSA_GD_ENABLE=1 \
@@ -36,13 +36,13 @@ METHODS = {
     "cuda": "CUDA Copy",
     "batch": "CUDA Copy Batch",
     "triton": "CUDA Kernel",
-    "iaxl": "IAXL DSA",
+    "iaxl": "IAXL Copy",
 }
 METHOD_COLORS = {
     "CUDA Copy": "#d62728",
     "CUDA Copy Batch": "#ff7f0e",
     "CUDA Kernel": "#2ca02c",
-    "IAXL DSA": "#1f77b4",
+    "IAXL Copy": "#1f77b4",
 }
 # Same color per method; the line style tells the variants apart.
 VARIANT_STYLES = {"": ("-", "o"), "max": ("--", None), "min": (":", None)}
@@ -350,10 +350,10 @@ def run(frag_bytes: int, args: argparse.Namespace) -> list[Result]:
                 cuda_timing=False,
                 warmup=args.warmup,
                 iterations=args.iterations,
-                label=label + ("IAXL DSA",),
+                label=label + ("IAXL Copy",),
             )
             iaxl_copier.close()
-            results.append(Result("IAXL DSA", direction, elapsed, total_bytes, valid()))
+            results.append(Result("IAXL Copy", direction, elapsed, total_bytes, valid()))
 
     return results
 
@@ -405,7 +405,7 @@ def plot_results(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Compare fragmented H2D/D2H copies using CUDA, Triton, and IAXL DSA."
+        description="Compare fragmented H2D/D2H copies using CUDA, Triton, and IAXL."
     )
     parser.add_argument("--total-gib", type=float, default=0.1)
     parser.add_argument("--frag-sizes", type=parse_sizes, default=DEFAULT_FRAG_SIZES)
