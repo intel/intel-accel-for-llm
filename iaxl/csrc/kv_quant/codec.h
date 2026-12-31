@@ -8,6 +8,11 @@
 //
 //   tqmse<B>   TurboQuant-MSE: unit-norm rows, a shared Haar rotation, a Beta Lloyd-Max codebook
 //              of 2^B centroids; page = [rows x (head_dim*B/8) packed indices || rows x bf16 norm]
+//   tqmse2x[N] tqmse2 whose last N rotated coordinates (a multiple of 16, default 16) take 1 bit
+//              (sign) instead of 2, so with N = 16 a row's indices and norm are exactly head_dim/4
+//              bytes: 2.00 bit/value, and a quantized page divides a bf16 / fp8 page (tqmse2's
+//              2.0625 bit/value leaves 3.87 quantized pages per fp8 page, which kvinf rounds
+//              down to 3). Row = [(head_dim-N)/4 bytes of 2-bit chunks || N/8 bytes of sign bits]
 //   int<B>     plain asymmetric quantization per group of 32 values with fp16 scale / zero;
 //              page = [rows x (head_dim*B/8) packed indices || rows x head_dim/32 x (scale, zero)]
 //
@@ -42,8 +47,8 @@ struct Codec {
                         size_t out_stride, const int64_t *ids, size_t n) const = 0;
 };
 
-// "tqmse2|tqmse3|tqmse4|int2|int3|int4|copy" for pages of `page_bytes` holding vectors of
-// `head_dim` elements of `elem_size` bytes (2: bf16, 1: fp8 e4m3fn); throws std::invalid_argument
+// "tqmse2|tqmse2x[N]|tqmse3|tqmse4|int2|int3|int4|copy" for pages of `page_bytes` holding vectors
+// of `head_dim` elements of `elem_size` bytes (2: bf16, 1: fp8 e4m3fn); throws std::invalid_argument
 // for an unknown name or an unsupported geometry / element type / CPU (the caller turns that
 // into a startup error). `copy` is the identity codec for tests.
 std::unique_ptr<Codec> codec_by_name(const std::string &name, size_t page_bytes, int head_dim,
@@ -54,8 +59,9 @@ std::unique_ptr<Codec> codec_by_name(const std::string &name, size_t page_bytes,
 std::vector<float> tqmse_centroids(int head_dim, int bits);
 std::vector<uint16_t> tqmse_rotation(int head_dim);
 
-// Family constructors (codec.cpp dispatches to them after the CPU checks).
-std::unique_ptr<Codec> make_tqmse(int bits, int64_t rows, int64_t head_dim, int elem_size);
+// Family constructors (codec.cpp dispatches to them after the CPU checks). `low` is tqmse2x's N:
+// coordinates coded with 1 bit (0 for tqmse<B>).
+std::unique_ptr<Codec> make_tqmse(int bits, int64_t rows, int64_t head_dim, int elem_size, int64_t low = 0);
 std::unique_ptr<Codec> make_intq(int bits, int64_t rows, int64_t head_dim, int elem_size);
 
 } // namespace iaxl::kv_quant

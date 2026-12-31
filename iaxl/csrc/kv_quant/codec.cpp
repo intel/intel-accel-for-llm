@@ -42,9 +42,19 @@ std::unique_ptr<Codec> codec_by_name(const std::string &name, size_t page_bytes,
         return std::make_unique<CopyCodec>(page_bytes);
     const bool tqmse = name.rfind("tqmse", 0) == 0, intq = name.rfind("int", 0) == 0;
     const std::string digits = name.substr(tqmse ? 5 : 3);
-    if (!(tqmse || intq) || digits.size() != 1 || digits[0] < '2' || digits[0] > '4')
+    const bool squeezed = tqmse && digits.rfind("2x", 0) == 0;
+    int64_t low = 0;
+    if (squeezed) { // tqmse2x[N]: N coordinates at 1 bit, 16 when omitted
+        const std::string n = digits.substr(2);
+        if (n.empty())
+            low = 16;
+        else if (n.size() <= 4 && n.find_first_not_of("0123456789") == std::string::npos)
+            low = std::stoll(n);
+        else
+            throw std::invalid_argument("kv_quant: unknown codec '" + name + "' (tqmse2x[N], N a multiple of 16)");
+    } else if (!(tqmse || intq) || digits.size() != 1 || digits[0] < '2' || digits[0] > '4')
         throw std::invalid_argument("kv_quant: unknown codec '" + name +
-                                    "' (tqmse2|tqmse3|tqmse4|int2|int3|int4|copy)");
+                                    "' (tqmse2|tqmse2x[N]|tqmse3|tqmse4|int2|int3|int4|copy)");
     if (elem_size != 1 && elem_size != 2)
         throw std::invalid_argument("kv_quant: " + name + " needs bf16 or fp8 (e4m3) pages");
     if (head_dim <= 0 || page_bytes % (head_dim * elem_size))
@@ -53,7 +63,7 @@ std::unique_ptr<Codec> codec_by_name(const std::string &name, size_t page_bytes,
         throw std::invalid_argument("kv_quant: " + name + " needs an AVX-512 CPU");
     const int bits = digits[0] - '0';
     const int64_t rows = page_bytes / (head_dim * elem_size);
-    return tqmse ? make_tqmse(bits, rows, head_dim, elem_size) : make_intq(bits, rows, head_dim, elem_size);
+    return tqmse ? make_tqmse(bits, rows, head_dim, elem_size, low) : make_intq(bits, rows, head_dim, elem_size);
 }
 
 } // namespace iaxl::kv_quant
