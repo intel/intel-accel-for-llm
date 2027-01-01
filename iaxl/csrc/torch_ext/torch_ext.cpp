@@ -16,6 +16,13 @@ using namespace profiler;
 
 namespace py = pybind11;
 
+// predictor.cpp: the C side of kvinf's top-k predictor (internal/kvinf/kvinf/topk)
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+predictor_segstore_select(const torch::Tensor &scores, const torch::Tensor &resident, const torch::Tensor &inflight,
+                          const torch::Tensor &table, int64_t spb, int64_t first_seg, double floor, double hysteresis);
+torch::Tensor predictor_segstore_apply(torch::Tensor resident, torch::Tensor inflight, torch::Tensor rows, torch::Tensor segs,
+                                       torch::Tensor blocks, torch::Tensor count, int64_t invalid_base, int64_t max_segs);
+
 // Block indices given as a tensor skip the per-element Python conversion of a list.
 static std::vector<int64_t> index_vector(const torch::Tensor &indices) {
     if (!indices.is_cpu() || indices.dim() != 1 || indices.scalar_type() != torch::kInt64 ||
@@ -307,6 +314,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         },
         "(centroids fp32 [2^bits], rotation P bf16 [head_dim, head_dim]) of tqmse<bits>",
         py::arg("head_dim"), py::arg("bits"));
+
+    // ---- kvinf's top-k predictor (predictor.cpp): the SegStore selection for its ranking thread, the apply for the step ----
+    m.def(
+        "predictor_segstore_select", &predictor_segstore_select,
+        "For every layer of one request: the SegStore rows to refill and the candidate segs that take\n"
+        "them. scores (P, n) float32 of the candidate segs (rows contiguous, any row stride), resident\n"
+        "(P, M) int64 the request-relative seg each row holds (-1 none), inflight (P, M) bool the rows\n"
+        "being written, table the blocks of the candidates' positions (spb segs a block), first_seg\n"
+        "the seg of column 0. Returns (rows, segs, blocks (P, M) int64, count (P,)): the first count[p]\n"
+        "triples of layer p. Releases the GIL.",
+        py::arg("scores"), py::arg("resident"), py::arg("inflight"), py::arg("table"), py::arg("spb"), py::arg("first_seg"),
+        py::arg("floor"), py::arg("hysteresis"));
+    m.def(
+        "predictor_segstore_apply", &predictor_segstore_apply,
+        "A predictor_segstore_select choice into the live tables, in place: triples whose row went into\n"
+        "flight since are dropped (compacted, count updated), the rows take their segs and go into\n"
+        "flight. Returns the flat store_row indices (invalid_base + layer * max_segs + seg) of the segs\n"
+        "the rows held, to unmap.",
+        py::arg("resident"), py::arg("inflight"), py::arg("rows"), py::arg("segs"), py::arg("blocks"), py::arg("count"),
+        py::arg("invalid_base"), py::arg("max_segs"));
 
     m.def(
         "compress_tensors",
